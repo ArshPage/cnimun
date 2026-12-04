@@ -1,0 +1,23 @@
+{
+  "name": "CNIMUN Racing Pad",
+  "short_name": "CNIMUN Pad",
+  "description": "Smartphone racing controller for CNIMUN Racing",
+  "start_url": "./controller.html",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#090a0f",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./assets/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

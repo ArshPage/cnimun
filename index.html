@@ -3,29 +3,43 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CNIMUN Racing 🏎️</title>
+    <title>CNIMUN Racing — AirConsole Party Racing</title>
+    <meta name="description" content="Play 2, 3, or 4 player split-screen 3D arcade car racing on your TV or PC using smartphones as wireless controllers. Scan 1 QR code and race!">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="CNIMUN Racing — Party Split-Screen Arcade">
+    <meta property="og:description" content="Open on a TV or PC, scan one QR code with your phones, and race up to 4 friends in 3D split-screen!">
+    <meta property="og:image" content="./assets/og-preview.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="CNIMUN Racing">
+    <meta name="twitter:description" content="AirConsole-style 2-4 player split-screen 3D racing with phone controllers.">
+    <meta name="twitter:image" content="./assets/og-preview.png">
+    <link rel="icon" type="image/svg+xml" href="./assets/icons/favicon.svg">
+    <link rel="apple-touch-icon" href="./assets/icons/icon-192.png">
     <link rel="stylesheet" href="styles.css">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏎️</text></svg>">
-    <!-- Local vendored libraries (no runtime CDN dependencies) -->
     <script src="./vendor/qrcode.min.js"></script>
     <script src="./vendor/peerjs.min.js"></script>
 </head>
 <body>
     <canvas id="gameCanvas"></canvas>
 
-    <!-- Top-right Utility Controls (Host) -->
+    <!-- Top-right Utility Bar -->
     <div id="hostControls" class="host-controls">
+        <span id="fpsBadge" class="fps-badge" style="display:none;">60 FPS</span>
+        <button id="howToBtn" class="util-btn" title="How to Play">📖 How to Play</button>
+        <button id="settingsBtn" class="util-btn" title="Settings">⚙️</button>
         <button id="pauseBtn" class="util-btn" title="Pause / Menu (Esc)" style="display:none;">⏸</button>
-        <button id="muteBtn" class="util-btn" title="Toggle Sound">🔊</button>
-        <button id="qualityBtn" class="util-btn" title="Graphics Quality">⚡ High</button>
+        <button id="muteBtn" class="util-btn" title="Toggle Mute">🔊</button>
         <button id="fullscreenBtn" class="util-btn" title="Fullscreen">⛶</button>
     </div>
+
+    <!-- F3 Debug Panel -->
+    <pre id="debugPanel" class="debug-panel" style="display:none;"></pre>
 
     <!-- Loading Overlay -->
     <div id="loadingOverlay" class="overlay">
         <div class="menu-content loading-box">
             <h1 class="game-title">🏎️ CNIMUN RACING</h1>
-            <p class="subtitle">Loading 3D Garage &amp; Circuit...</p>
+            <p class="subtitle">Loading 3D Garage &amp; Circuits...</p>
             <div class="progress-track">
                 <div id="loadingBar" class="progress-fill"></div>
             </div>
@@ -33,19 +47,66 @@
         </div>
     </div>
 
-    <!-- Menu Screen (AirConsole Lobby) -->
+    <!-- Mobile Phone Landing (auto-shown if opened on a small touch screen) -->
+    <div id="mobileLanding" class="overlay" style="display:none;">
+        <div class="menu-content loading-box">
+            <h1 class="game-title">🏎️ CNIMUN RACING</h1>
+            <p class="subtitle">Detected Smartphone Browser</p>
+            <div class="connect-card" style="flex-direction:column; gap:0.8rem;">
+                <p style="color:#cbd5e1; font-size:0.92rem;">Joining a race on a TV or PC? Enter the 4-character Room Code below:</p>
+                <input id="mobileCodeInput" type="text" class="code-entry" placeholder="ROOM CODE" maxlength="10" autocapitalize="characters">
+                <button id="mobileGoBtn" class="btn">📱 JOIN AS CONTROLLER</button>
+            </div>
+            <button id="switchToHostBtn" class="btn btn-secondary btn-sm">📺 Switch to TV Host Screen</button>
+        </div>
+    </div>
+
+    <!-- Host Lobby Screen -->
     <div id="menu" class="overlay" style="display:none;">
         <div class="menu-content airconsole-lobby">
-            <h1 class="game-title">🏎️ CNIMUN RACING</h1>
-            <p class="subtitle">AirConsole Phone Controller Party Game</p>
+            <div class="lobby-header">
+                <h1 class="game-title">🏎️ CNIMUN RACING</h1>
+                <p class="subtitle">Scan 1 QR Code · Race Up To 4 Friends</p>
+            </div>
 
-            <!-- Mode Selector: 2, 3 or 4 Players -->
-            <div class="lobby-section">
-                <div class="section-title">Select Players Mode</div>
-                <div class="mode-buttons" id="modeSelector">
-                    <button class="mode-btn" data-players="2">2 PLAYERS</button>
-                    <button class="mode-btn active" data-players="3">3 PLAYERS</button>
-                    <button class="mode-btn" data-players="4">4 PLAYERS</button>
+            <!-- Options Bar -->
+            <div class="lobby-options-grid">
+                <div class="option-card">
+                    <span class="section-title">Players</span>
+                    <div class="mode-buttons" id="modeSelector">
+                        <button class="mode-btn" data-players="2">2P</button>
+                        <button class="mode-btn active" data-players="3">3P</button>
+                        <button class="mode-btn" data-players="4">4P</button>
+                    </div>
+                </div>
+                <div class="option-card">
+                    <span class="section-title">Track</span>
+                    <select id="trackSelect" class="lobby-select"></select>
+                    <div id="trackRecordBadge" class="record-badge">🏆 Track Record: --:--.--</div>
+                </div>
+                <div class="option-card compact-opts">
+                    <div>
+                        <label class="section-title" for="lapSelect">Laps</label>
+                        <select id="lapSelect" class="lobby-select">
+                            <option value="1">1</option>
+                            <option value="3" selected>3</option>
+                            <option value="5">5</option>
+                            <option value="10">10</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="section-title" for="botSelect">AI Bots</label>
+                        <select id="botSelect" class="lobby-select">
+                            <option value="off" selected>Off</option>
+                            <option value="easy">Easy</option>
+                            <option value="normal">Normal</option>
+                            <option value="hard">Hard</option>
+                        </select>
+                    </div>
+                    <label class="toggle-chip">
+                        <input type="checkbox" id="catchupToggle" checked>
+                        <span>Catch-up</span>
+                    </label>
                 </div>
             </div>
 
@@ -57,36 +118,103 @@
                 </div>
                 <div class="connect-details">
                     <div class="detail-label">OR OPEN ON PHONE:</div>
-                    <div class="connect-url" id="connectUrlText">cnimun.com</div>
-                    <div class="detail-label" style="margin-top: 8px;">ROOM CODE:</div>
+                    <div class="connect-url" id="connectUrlText">cnimun.com/controller.html</div>
+                    <div class="detail-label" style="margin-top: 6px;">ROOM CODE:</div>
                     <div class="room-code-badge" id="roomCodeDisplay">LOADING...</div>
                     <div id="hostConnHint" class="host-conn-hint">Connecting to matchmaking...</div>
+                    <div class="invite-actions">
+                        <button id="copyInviteBtn" class="btn btn-secondary btn-sm">📋 Copy Invite Link</button>
+                        <button id="openJoinModalBtn" class="btn btn-secondary btn-sm">📱 Join with Code</button>
+                    </div>
                 </div>
             </div>
 
             <!-- Joined Players Status -->
             <div class="slots-container" id="slotsContainer"></div>
 
-            <div class="lap-select">
-                <label for="lapSelect">Laps:</label>
-                <select id="lapSelect">
-                    <option value="1">1</option>
-                    <option value="3" selected>3</option>
-                    <option value="5">5</option>
-                    <option value="10">10</option>
-                </select>
-                <span class="fallback-hint">Keyboard fallback: P1 (WASD) · P2 (Arrow Keys)</span>
-            </div>
-
             <div class="start-actions">
                 <button id="startBtn" class="btn pulse" disabled>⏳ WAITING FOR PLAYERS (0/3)</button>
-                <button id="forceStartBtn" class="btn btn-secondary btn-sm">⌨️ Start Anyway (Keyboard / Practice)</button>
+                <button id="forceStartBtn" class="btn btn-secondary btn-sm">⌨️ Start Anyway (Keyboard / Gamepad / Bots)</button>
+                <span class="fallback-hint">P1: WASD + Shift (Drift) + R (Respawn) · P2: Arrows + Space · P1 phone also acts as Party Leader</span>
+            </div>
+
+            <footer class="lobby-footer">
+                <span>Models: Kenney CC0 (<a href="./assets/CREDITS.md" target="_blank" rel="noopener">Credits</a>)</span>
+                <span>·</span>
+                <span>Press <kbd>F3</kbd> for Debug</span>
+                <span>·</span>
+                <a href="https://github.com/ArshPage/cnimun" target="_blank" rel="noopener">GitHub Repo</a>
+            </footer>
+        </div>
+    </div>
+
+    <!-- Join With Code Modal -->
+    <div id="joinWithCodeModal" class="overlay" style="display:none;">
+        <div class="menu-content loading-box">
+            <h2 style="margin-bottom:0.6rem;">📱 Join With Room Code</h2>
+            <p style="color:#94a3b8; font-size:0.9rem; margin-bottom:1rem;">Enter the 4-character Room Code shown on the host TV screen:</p>
+            <input id="hostJoinCodeInput" type="text" class="code-entry" placeholder="e.g. 472R" maxlength="10" autocapitalize="characters">
+            <div class="results-actions" style="margin-top:1rem;">
+                <button id="hostJoinCodeGoBtn" class="btn">🚀 OPEN CONTROLLER</button>
+                <button id="closeJoinModalBtn" class="btn btn-secondary">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="overlay" style="display:none;">
+        <div class="menu-content loading-box">
+            <h2 style="margin-bottom:1rem;">⚙️ Host Settings</h2>
+            <div class="settings-list">
+                <label class="setting-row">
+                    <span>Master Volume</span>
+                    <input id="volSlider" type="range" min="0" max="1" step="0.05" value="0.75">
+                </label>
+                <label class="setting-row">
+                    <span>Sound Effects</span>
+                    <input id="sfxToggle" type="checkbox" checked>
+                </label>
+                <label class="setting-row">
+                    <span>Background Music</span>
+                    <input id="musicToggle" type="checkbox" checked>
+                </label>
+                <label class="setting-row">
+                    <span>Graphics Quality</span>
+                    <select id="qualitySelect" class="lobby-select">
+                        <option value="low">Low (Max FPS)</option>
+                        <option value="medium" selected>Medium (Balanced)</option>
+                        <option value="high">High (Realtime Shadows)</option>
+                    </select>
+                </label>
+                <label class="setting-row">
+                    <span>Show FPS Counter</span>
+                    <input id="fpsToggle" type="checkbox">
+                </label>
+            </div>
+            <button id="closeSettingsBtn" class="btn" style="margin-top:1.2rem;">Done</button>
+        </div>
+    </div>
+
+    <!-- How to Play Modal -->
+    <div id="howToModal" class="overlay" style="display:none;">
+        <div class="menu-content loading-box" style="text-align:left;">
+            <h2 style="text-align:center; margin-bottom:0.8rem;">📖 How to Play CNIMUN Racing</h2>
+            <ul class="howto-list">
+                <li><strong>1. Host on TV/PC:</strong> Choose 2P, 3P, or 4P mode, pick a track and laps.</li>
+                <li><strong>2. Scan 1 QR Code:</strong> Everyone scans the QR code on their phone, picks a name, car model, and color.</li>
+                <li><strong>3. Party Leader:</strong> Player 1's phone gets Start, Pause, Restart, and Lobby controls—no TV mouse needed!</li>
+                <li><strong>4. Drift &amp; Mini-Turbo:</strong> Hold <strong>BRAKE/DRIFT</strong> while turning at speed to slide! Hold for blue/purple sparks, then release for a turbo boost.</li>
+                <li><strong>5. Track Pads &amp; Boxes:</strong> Hit glowing blue boost pads and yellow item boxes (Rocket, Shield, Oil Slick).</li>
+                <li><strong>6. Stuck?</strong> Hold <strong>Respawn</strong> for 1 s on your phone (or wait 3 s stuck) to reset cleanly onto the track.</li>
+            </ul>
+            <div style="text-align:center; margin-top:1.2rem;">
+                <button id="closeHowToBtn" class="btn">Got It!</button>
             </div>
         </div>
     </div>
 
     <!-- Countdown -->
-    <div id="countdown" class="overlay" style="display:none;">
+    <div id="countdown" class="overlay" style="display:none; background: rgba(0,0,0,0.45);">
         <div class="countdown-text" id="countdownText">3</div>
     </div>
 
@@ -95,7 +223,7 @@
         <div class="hud-center">
             <span id="raceTime">0:00.00</span>
         </div>
-        <canvas id="minimapCanvas" width="120" height="120" title="Track Minimap"></canvas>
+        <canvas id="minimapCanvas" width="128" height="128" title="Track Minimap"></canvas>
         <div id="hudPanelsContainer" class="hud-grid"></div>
     </div>
 
@@ -114,7 +242,7 @@
         </div>
     </div>
 
-    <!-- Pause Overlay (Esc or Pause button) -->
+    <!-- Pause Overlay -->
     <div id="pauseOverlay" class="overlay" style="display:none;">
         <div class="menu-content loading-box">
             <h1 class="game-title">⏸ PAUSED</h1>

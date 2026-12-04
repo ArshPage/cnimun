@@ -3,12 +3,17 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>CNIMUN Controller 🎮</title>
+    <link rel="manifest" href="./controller.manifest.json">
+    <link rel="icon" type="image/svg+xml" href="./assets/icons/favicon.svg">
+    <link rel="apple-touch-icon" href="./assets/icons/icon-192.png">
     <link rel="stylesheet" href="controller.css">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎮</text></svg>">
 </head>
 <body>
-    <!-- Portrait Orientation Hint (only shown during active gamepad if tall portrait) -->
+    <!-- Portrait Orientation Hint -->
     <div id="rotateOverlay" class="rotate-overlay" style="display:none;">
         <div class="rotate-card">
             <div class="rotate-icon">📱↻</div>
@@ -18,7 +23,17 @@
         </div>
     </div>
 
-    <!-- Join / Profile Setup Screen -->
+    <!-- Auto-Reconnecting Overlay -->
+    <div id="reconnectingOverlay" class="rotate-overlay" style="display:none; background: rgba(9, 10, 15, 0.92);">
+        <div class="rotate-card">
+            <div class="rotate-icon">📡</div>
+            <h2>Reconnecting to TV...</h2>
+            <p id="reconnectDetail">Restoring your race slot automatically...</p>
+            <button id="cancelReconnectBtn" type="button" class="dismiss-rotate">Leave Room</button>
+        </div>
+    </div>
+
+    <!-- 1. Join / Profile Setup Screen -->
     <div id="joinScreen" class="c-screen">
         <div class="join-card">
             <h1 class="logo-title">🏎️ CNIMUN PAD</h1>
@@ -26,7 +41,7 @@
 
             <div class="form-group">
                 <label for="roomCodeInput">Room Code</label>
-                <input type="text" id="roomCodeInput" placeholder="e.g. 472R" maxlength="12" autocomplete="off" autocorrect="off" autocapitalize="characters">
+                <input type="text" id="roomCodeInput" placeholder="e.g. 472R" maxlength="10" autocomplete="off" autocorrect="off" autocapitalize="characters">
             </div>
 
             <div class="form-group">
@@ -35,7 +50,17 @@
             </div>
 
             <div class="form-group">
-                <label>Choose Car Color</label>
+                <label for="carTypeSelect">Race Car</label>
+                <select id="carTypeSelect" class="ctrl-select">
+                    <option value="formula">Formula GP (Balanced)</option>
+                    <option value="future">Hyper GT (Top Speed)</option>
+                    <option value="sports">Sports Coupe (Agile)</option>
+                    <option value="rally">Rally Hatch (High Grip)</option>
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label>Car Color</label>
                 <div class="color-options" id="colorPicker">
                     <button type="button" class="color-btn active" data-color="#e83030" style="background:#e83030;" aria-label="Red"></button>
                     <button type="button" class="color-btn" data-color="#3080e8" style="background:#3080e8;" aria-label="Blue"></button>
@@ -51,7 +76,35 @@
         </div>
     </div>
 
-    <!-- Active Controller Screen -->
+    <!-- 2. Waiting Room / Lobby Screen -->
+    <div id="waitingScreen" class="c-screen center-screen" style="display:none;">
+        <div class="join-card">
+            <div class="wait-badge-row">
+                <span id="waitSlotTag" class="badge-tag">P1</span>
+                <span id="waitName" class="wait-name">Player</span>
+            </div>
+            <h2 style="margin:0.6rem 0 0.3rem;">⏳ Waiting for Race Start</h2>
+            <p id="waitHint" class="subtitle" style="margin-bottom:1.1rem;">Look at the TV screen</p>
+
+            <div id="leaderLobbyControls" style="display:none; margin-bottom:1rem;">
+                <p style="font-size:0.8rem; color:#fbbf24; margin-bottom:0.5rem;">👑 You are Party Leader (P1)</p>
+                <button id="leaderStartBtn" class="primary-btn">🏁 START RACE</button>
+            </div>
+
+            <div class="wait-actions">
+                <button id="waitSettingsBtn" type="button" class="secondary-btn">⚙️ Pad Settings</button>
+                <button id="waitLeaveBtn" type="button" class="secondary-btn danger-btn">🚪 Leave Game</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 3. Countdown Screen -->
+    <div id="countdownScreen" class="c-screen center-screen" style="display:none;">
+        <div id="phoneCountdownNum" class="phone-countdown">3</div>
+        <p style="color:#94a3b8; font-weight:700; letter-spacing:1.5px;">GET READY!</p>
+    </div>
+
+    <!-- 4. Active Racing Gamepad Screen -->
     <div id="gamepadScreen" class="c-screen" style="display:none;">
         <div class="hud-bar">
             <div class="player-badge" id="playerBadge">
@@ -61,14 +114,20 @@
             <div class="telemetry-pills">
                 <span id="posBadge" class="tele-pill">POS -</span>
                 <span id="lapBadge" class="tele-pill">LAP 1/3</span>
+                <span id="pingBadge" class="tele-pill">-- ms</span>
                 <span id="wrongWayBanner" class="tele-pill wrong-pill" style="display:none;">⚠️ WRONG WAY</span>
             </div>
-            <div id="connStatus" class="conn-dot online" title="Connected"></div>
+            <div class="bar-actions">
+                <button id="btnRespawn" type="button" class="mini-btn" title="Hold 1s to Respawn">↻ Reset</button>
+                <button id="btnPadPause" type="button" class="mini-btn" style="display:none;" title="Pause">⏸</button>
+                <button id="btnPadSettings" type="button" class="mini-btn" title="Controller Settings">⚙️</button>
+                <div id="connStatus" class="conn-dot online" title="Connected"></div>
+            </div>
         </div>
 
-        <div class="pad-layout">
-            <!-- Steering Pad (Left) -->
-            <div class="pad-section steer-section">
+        <div id="padLayout" class="pad-layout">
+            <!-- Left Half: Seamless Touch Steering Zone (zero dead gap!) -->
+            <div id="steerZone" class="pad-section steer-section">
                 <button id="btnLeft" class="touch-btn steer-btn left-btn" type="button">
                     <span>◀</span>
                 </button>
@@ -77,11 +136,11 @@
                 </button>
             </div>
 
-            <!-- Pedals / Actions (Right) -->
-            <div class="pad-section pedal-section">
+            <!-- Right Half: Pedals (Brake/Drift & Gas) -->
+            <div id="pedalZone" class="pad-section pedal-section">
                 <button id="btnBrake" class="touch-btn pedal-btn brake-btn" type="button">
                     <span class="label">BRAKE</span>
-                    <span class="sub">REV</span>
+                    <span class="sub">DRIFT / REV</span>
                 </button>
                 <button id="btnGas" class="touch-btn pedal-btn gas-btn" type="button">
                     <span class="label">GAS</span>
@@ -91,8 +150,82 @@
         </div>
     </div>
 
-    <!-- Local vendored PeerJS for zero-server WebRTC P2P communication -->
+    <!-- 5. Paused Screen -->
+    <div id="pausedScreen" class="c-screen center-screen" style="display:none;">
+        <div class="join-card">
+            <h2>⏸ Race Paused</h2>
+            <p class="subtitle" style="margin-top:0.3rem;">Check the TV screen</p>
+            <div id="leaderPauseControls" style="display:none; flex-direction:column; gap:10px;">
+                <button id="leaderResumeBtn" class="primary-btn">▶ RESUME RACE</button>
+                <button id="leaderPauseRestartBtn" class="secondary-btn">🔄 RESTART RACE</button>
+                <button id="leaderPauseLobbyBtn" class="secondary-btn">📋 BACK TO LOBBY</button>
+            </div>
+            <button id="pausedLeaveBtn" type="button" class="secondary-btn danger-btn" style="margin-top:1rem;">🚪 Leave Game</button>
+        </div>
+    </div>
+
+    <!-- 6. Results Screen -->
+    <div id="finishedScreen" class="c-screen center-screen" style="display:none;">
+        <div class="join-card">
+            <h1 id="resultPosText" class="logo-title" style="font-size:2.3rem;">🏆 #1</h1>
+            <p id="resultWinnerLine" class="subtitle" style="margin-bottom:0.8rem;">Race Finished!</p>
+            <div class="result-stats">
+                <div><span>Total Time:</span> <strong id="resultTotalTime">--</strong></div>
+                <div><span>Best Lap:</span> <strong id="resultBestLap">--</strong></div>
+            </div>
+            <div id="leaderResultControls" style="display:none; flex-direction:column; gap:10px; margin-top:1rem;">
+                <button id="leaderRaceAgainBtn" class="primary-btn">🔄 RACE AGAIN</button>
+                <button id="leaderLobbyBtn" class="secondary-btn">📋 BACK TO LOBBY</button>
+            </div>
+            <button id="resultLeaveBtn" type="button" class="secondary-btn danger-btn" style="margin-top:0.8rem;">🚪 Leave Game</button>
+        </div>
+    </div>
+
+    <!-- 7. Spectator Wait Screen (if joined mid-race) -->
+    <div id="spectatorScreen" class="c-screen center-screen" style="display:none;">
+        <div class="join-card">
+            <h2>👀 Race In Progress</h2>
+            <p id="spectatorMsg" style="color:#94a3b8; font-size:0.9rem; margin:0.8rem 0 1.2rem;">
+                Wait for this race to finish so you can join the next race in the lobby!
+            </p>
+            <button id="spectatorRetryBtn" class="primary-btn">🔄 CHECK LOBBY NOW</button>
+            <button id="spectatorLeaveBtn" class="secondary-btn" style="margin-top:0.6rem;">Back</button>
+        </div>
+    </div>
+
+    <!-- Controller Settings Sheet -->
+    <div id="ctrlSettingsModal" class="rotate-overlay" style="display:none; background:rgba(9,10,15,0.92);">
+        <div class="join-card" style="text-align:left;">
+            <h2 style="text-align:center; margin-bottom:1rem;">⚙️ Pad Settings</h2>
+            <div class="ctrl-setting-row">
+                <label for="sensSlider">Steering Sensitivity</label>
+                <input id="sensSlider" type="range" min="0.6" max="1.5" step="0.1" value="1.0">
+            </div>
+            <label class="ctrl-setting-row">
+                <span>Tilt-to-Steer (Gyro)</span>
+                <input id="tiltToggle" type="checkbox">
+            </label>
+            <label class="ctrl-setting-row">
+                <span>Auto-Gas</span>
+                <input id="autoGasToggle" type="checkbox">
+            </label>
+            <label class="ctrl-setting-row">
+                <span>Left-Handed Layout</span>
+                <input id="leftHandToggle" type="checkbox">
+            </label>
+            <label class="ctrl-setting-row">
+                <span>Haptic Vibration</span>
+                <input id="hapticToggle" type="checkbox" checked>
+            </label>
+            <div id="tiltStatusHint" style="font-size:0.75rem; color:#94a3b8; margin-top:4px;"></div>
+            <div style="display:flex; gap:8px; margin-top:1rem;">
+                <button id="closeCtrlSettingsBtn" type="button" class="primary-btn" style="margin:0;">Done</button>
+                <button id="settingsLeaveBtn" type="button" class="secondary-btn danger-btn">Leave</button>
+            </div>
+        </div>
+    </div>
+
     <script src="./vendor/peerjs.min.js"></script>
-    <script src="./js/controller.js"></script>
+    <script type="module" src="./js/controller.js"></script>
 </body>
 </html>

@@ -2,22 +2,40 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/GLTFLoader.js';
 
 const MODEL_PATHS = {
-    car: './assets/models/racing/vehicle-truck-red.glb',
-    forest: './assets/models/racing/decoration-forest.glb',
-    tents: './assets/models/racing/decoration-tents.glb',
-    finish: './assets/models/racing/track-finish.glb',
-    trees: './assets/models/city/grass-trees.glb',
-    treesTall: './assets/models/city/grass-trees-tall.glb',
-    garage: './assets/models/city/building-garage.glb',
-    building: './assets/models/city/building-small-a.glb',
+    car_formula: './assets/models/cars/race.glb',
+    car_future:  './assets/models/cars/race-future.glb',
+    car_sports:  './assets/models/cars/sedan-sports.glb',
+    car_rally:   './assets/models/cars/hatchback-sports.glb',
+    cone:        './assets/models/cars/cone.glb',
+    forest:      './assets/models/racing/decoration-forest.glb',
+    tents:       './assets/models/racing/decoration-tents.glb',
+    trees:       './assets/models/city/grass-trees.glb',
+    treesTall:   './assets/models/city/grass-trees-tall.glb',
+    garage:      './assets/models/city/building-garage.glb',
+    building:    './assets/models/city/building-small-a.glb',
 };
+
+// Paint swatch detector per car model so ONLY primary car body paint is tinted,
+// keeping windshields, tires, headlights, and trim untouched.
+function isCarPaintPixel(modelKey, r, g, b) {
+    if (modelKey === 'car_future') {
+        // Blue paint block
+        return b > 165 && r < 135 && (b - r) > 55 && (b - g) > 30;
+    }
+    if (modelKey === 'car_rally') {
+        // Green/teal paint block
+        return g > 125 && r < 115 && (g - r) > 40;
+    }
+    // car_formula & car_sports use the warm red paint block
+    return r > 175 && g < 130 && b < 110 && (r - g) > 75 && (r - b) > 85;
+}
 
 export class AssetManager {
     constructor() {
         this.loader = new GLTFLoader();
         this.cache = new Map();
         this.tintedMaterialCache = new Map();
-        this.baseColormapImage = null;
+        this.carColormapImages = new Map();
     }
 
     async preloadAll(onProgress) {
@@ -29,21 +47,19 @@ export class AssetManager {
                 const gltf = await this._loadGLTF(url);
                 this.cache.set(key, gltf.scene);
 
-                if (key === 'car' && !this.baseColormapImage) {
+                if (key.startsWith('car_')) {
                     gltf.scene.traverse((child) => {
                         if (child.isMesh && child.material && child.material.map && child.material.map.image) {
-                            this.baseColormapImage = child.material.map.image;
+                            this.carColormapImages.set(key, child.material.map.image);
                         }
                     });
                 }
             } catch (err) {
-                console.warn(`AssetManager: fallback enabled for "${key}" (${url}):`, err.message || err);
+                console.warn(`AssetManager: fallback active for "${key}" (${url}):`, err?.message || err);
                 this.cache.set(key, null);
             } finally {
                 completed++;
-                if (onProgress) {
-                    onProgress(completed, entries.length, key);
-                }
+                if (onProgress) onProgress(completed, entries.length, key);
             }
         });
 
@@ -62,25 +78,44 @@ export class AssetManager {
         return template.clone(true);
     }
 
-    // Returns { group, wheels: { fl, fr, bl, br }, setColor(hex) } or null if template failed to load
-    createCarModel(hexColor) {
-        const template = this.cache.get('car');
+    // Extract single baked Geometry + Material for fast THREE.InstancedMesh rendering
+    getInstancedMeshParts(key) {
+        const template = this.cache.get(key);
+        if (!template) return null;
+
+        template.updateMatrixWorld(true);
+        let found = null;
+        template.traverse((child) => {
+            if (!found && child.isMesh && child.geometry && child.material) {
+                const geom = child.geometry.clone();
+                geom.applyMatrix4(child.matrixWorld);
+                found = { geometry: geom, material: child.material };
+            }
+        });
+        return found;
+    }
+
+    // Build a cloned race car model tinted per player color
+    // Returns { group, wheels: { fl, fr, bl, br }, setColor(hex) } or null if unavailable
+    createCarModel(modelKey, hexColor) {
+        const resolvedKey = this.cache.get(modelKey) ? modelKey : 'car_formula';
+        const template = this.cache.get(resolvedKey);
         if (!template) return null;
 
         const root = new THREE.Group();
         const model = template.clone(true);
-        model.scale.setScalar(1.45);
+        model.scale.setScalar(1.75);
         root.add(model);
 
-        let bodyMesh = null;
+        const bodyMeshes = [];
         const wheels = { fl: null, fr: null, bl: null, br: null };
 
         model.traverse((child) => {
             if (child.isMesh) {
                 child.castShadow = true;
                 child.receiveShadow = false;
-                if (child.name === 'body') {
-                    bodyMesh = child;
+                if (child.name === 'body' || child.name === 'spoiler') {
+                    bodyMeshes.push(child);
                 }
             }
             if (child.name === 'wheel-front-left') wheels.fl = child;
@@ -90,9 +125,11 @@ export class AssetManager {
         });
 
         const applyColor = (hex) => {
-            if (!bodyMesh) return;
-            const mat = this._getTintedBodyMaterial(hex, bodyMesh.material);
-            if (mat) bodyMesh.material = mat;
+            if (!bodyMeshes.length) return;
+            const mat = this._getTintedBodyMaterial(resolvedKey, hex, bodyMeshes[0].material);
+            if (mat) {
+                for (const m of bodyMeshes) m.material = mat;
+            }
         };
 
         applyColor(hexColor);
@@ -104,22 +141,21 @@ export class AssetManager {
         };
     }
 
-    _getTintedBodyMaterial(hexColor, sourceMat) {
+    _getTintedBodyMaterial(modelKey, hexColor, sourceMat) {
         const normHex = new THREE.Color(hexColor).getHexString();
-        if (this.tintedMaterialCache.has(normHex)) {
-            return this.tintedMaterialCache.get(normHex);
+        const cacheKey = `${modelKey}:${normHex}`;
+        if (this.tintedMaterialCache.has(cacheKey)) {
+            return this.tintedMaterialCache.get(cacheKey);
         }
 
         const clonedMat = sourceMat.clone();
-        if (!this.baseColormapImage) {
+        const img = this.carColormapImages.get(modelKey);
+        if (!img) {
             clonedMat.color = new THREE.Color(hexColor);
-            this.tintedMaterialCache.set(normHex, clonedMat);
+            this.tintedMaterialCache.set(cacheKey, clonedMat);
             return clonedMat;
         }
 
-        // Recolor only the red vehicle paint swatch in Kenney's colormap texture,
-        // leaving windows, headlights, tires, and trim untouched.
-        const img = this.baseColormapImage;
         const canvas = document.createElement('canvas');
         canvas.width = img.width || 512;
         canvas.height = img.height || 512;
@@ -137,10 +173,9 @@ export class AssetManager {
             const r = data[i];
             const g = data[i + 1];
             const b = data[i + 2];
-            // Kenney's vehicle-truck-red primary paint block is warm red (~207..235, 83..105, 70..90)
-            if (r > 165 && g < 125 && b < 110 && (r - g) > 75 && (r - b) > 85) {
-                const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 130;
-                const factor = Math.max(0.65, Math.min(1.25, lum));
+            if (isCarPaintPixel(modelKey, r, g, b)) {
+                const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 140;
+                const factor = Math.max(0.68, Math.min(1.25, lum));
                 data[i]     = Math.min(255, Math.round(tr * factor));
                 data[i + 1] = Math.min(255, Math.round(tg * factor));
                 data[i + 2] = Math.min(255, Math.round(tb * factor));
@@ -155,7 +190,7 @@ export class AssetManager {
 
         clonedMat.map = tex;
         clonedMat.needsUpdate = true;
-        this.tintedMaterialCache.set(normHex, clonedMat);
+        this.tintedMaterialCache.set(cacheKey, clonedMat);
         return clonedMat;
     }
 }

@@ -1,634 +1,530 @@
-import * as THREE from 'three';
+import { COLOR_PALETTE, CAR_TYPE_KEYS, TUNING } from './config.js';
+import { getTrackById } from './tracks.js';
 import { AssetManager } from './AssetManager.js';
-import { SoundEngine }  from './Audio.js';
-import { Track }        from './Track.js';
-import { Car }          from './Car.js';
+import { SoundEngine } from './Audio.js';
+import { Track } from './Track.js';
+import { Car, resolveCarCollisions } from './Car.js';
+import { AirConsoleHost } from './network.js';
+import { InputManager } from './input.js';
+import { SceneRenderer, computeViewportRects } from './renderer.js';
+import { HudManager } from './hud.js';
 
-const COLOR_PALETTE = [
-    '#e83030',
-    '#3080e8',
-    '#2ecc71',
-    '#f39c12',
-    '#9b59b6',
-    '#e91e63'
-];
+const BOT_SKILLS = { easy: 0.72, normal: 0.86, hard: 0.96 };
 
-/* ═══════════════════════════════════════════════════
-   AIRCONSOLE / PEERJS NETWORK HOST
-   ═══════════════════════════════════════════════════ */
-class AirConsoleHost {
-    constructor(game) {
-        this.game = game;
-        this.roomCode = this._genRoomCode();
-        this.peer = null;
-        this.connections = new Map(); // conn.peer -> { slotIndex, conn, playerId }
-
-        this._initPeer();
-    }
-
-    _genRoomCode() {
-        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        let code = '';
-        for (let i = 0; i < 4; i++) {
-            code += chars.charAt(Math.floor(Math.random() * chars.length));
-        }
-        return code;
-    }
-
-    _initPeer() {
-        const peerId = `cnimun-${this.roomCode}`;
-        this.peer = new window.Peer(peerId, {
-            debug: 1,
-            config: {
-                iceServers: [
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' }
-                ]
-            }
-        });
-
-        this.peer.on('open', () => {
-            this.game.onRoomReady(this.roomCode);
-        });
-
-        this.peer.on('disconnected', () => {
-            // Re-establish signaling channel if idle connection drops
-            if (this.peer && !this.peer.destroyed) {
-                setTimeout(() => {
-                    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-                        this.peer.reconnect();
-                    }
-                }, 1500);
-            }
-        });
-
-        this.peer.on('connection', (conn) => {
-            conn.on('data', (data) => {
-                this._handleControllerMessage(conn, data);
-            });
-
-            conn.on('close', () => {
-                this._handleDisconnect(conn);
-            });
-
-            conn.on('error', () => {
-                this._handleDisconnect(conn);
-            });
-        });
-
-        this.peer.on('error', (err) => {
-            if (err.type === 'unavailable-id') {
-                this.roomCode = this._genRoomCode();
-                this._initPeer();
-            } else {
-                this.game.onHostNetworkError(err.type || 'network-error');
-            }
-        });
-    }
-
-    _handleControllerMessage(conn, data) {
-        if (!data || !data.type) return;
-
-        if (data.type === 'register') {
-            const result = this.game.registerPlayer(conn, data);
-            if (result.ok) {
-                this.connections.set(conn.peer, {
-                    slotIndex: result.slotIndex,
-                    conn,
-                    playerId: data.playerId || conn.peer
-                });
-                conn.send({
-                    type: 'registered',
-                    slot: `P${result.slotIndex + 1}`,
-                    name: result.name,
-                    color: result.color,
-                    reconnected: result.reconnected
-                });
-            } else {
-                conn.send({
-                    type: 'kick',
-                    reason: result.reason || 'Room is full for this player mode!'
-                });
-            }
-        } else if (data.type === 'input') {
-            const client = this.connections.get(conn.peer);
-            if (client && data.input) {
-                this.game.setPlayerInput(client.slotIndex, data.input);
-            }
-        }
-    }
-
-    _handleDisconnect(conn) {
-        const client = this.connections.get(conn.peer);
-        if (client) {
-            this.game.handlePlayerDisconnect(client.slotIndex, conn);
-            this.connections.delete(conn.peer);
-        }
-    }
-
-    sendToSlot(slotIndex, msg) {
-        for (const client of this.connections.values()) {
-            if (client.slotIndex === slotIndex && client.conn.open) {
-                client.conn.send(msg);
-            }
-        }
-    }
-
-    broadcast(msg) {
-        for (const { conn } of this.connections.values()) {
-            if (conn.open) conn.send(msg);
-        }
-    }
-}
-
-/* ═══════════════════════════════════════════════════
-   KEYBOARD INPUT FALLBACK
-   ═══════════════════════════════════════════════════ */
-class KeyboardInput {
-    constructor() {
-        this.k = {};
-        window.addEventListener('keydown', e => { this.k[e.code] = true; });
-        window.addEventListener('keyup',   e => { this.k[e.code] = false; });
-    }
-    p1() {
-        return { forward: !!this.k.KeyW, backward: !!this.k.KeyS, left: !!this.k.KeyA, right: !!this.k.KeyD };
-    }
-    p2() {
-        return { forward: !!this.k.ArrowUp, backward: !!this.k.ArrowDown, left: !!this.k.ArrowLeft, right: !!this.k.ArrowRight };
-    }
-}
-
-/* ═══════════════════════════════════════════════════
-   MAIN GAME ENGINE
-   ═══════════════════════════════════════════════════ */
 class Game {
     constructor() {
-        /* ── Canvas & Renderer ── */
-        this.canvas   = document.getElementById('gameCanvas');
-        this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true });
-        this.highQuality = true;
-        this._applyQualitySettings();
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        this.renderer.toneMappingExposure = 1.15;
-        this.renderer.setClearColor(0x7ec8e3);
-
-        /* ── Scene & Lights ── */
-        this.scene = new THREE.Scene();
-        this.scene.fog = new THREE.FogExp2(0x7ec8e3, 0.0025);
-        this._lights();
-
-        /* ── Audio & Assets ── */
-        this.sound  = new SoundEngine();
+        this.canvas = document.getElementById('gameCanvas');
         this.assets = new AssetManager();
+        this.sound = new SoundEngine();
+        this.input = new InputManager();
+        this.renderer = new SceneRenderer(this.canvas);
+        this.hud = new HudManager({
+            onStart: () => this.startCountdown(),
+            onForceStart: () => this.startCountdown(),
+            onRestart: () => this.startCountdown(),
+            onBackToLobby: () => this.showLobby(),
+            onTogglePause: (s) => this.togglePause(s),
+            onToggleMute: () => {
+                this.sound.init();
+                return this.sound.toggleMute();
+            },
+            onModeChange: (n) => this.setPlayerMode(n),
+            onTrackChange: (id) => this.loadTrack(id),
+            onBotsChange: () => this._refreshLobbyUI(),
+            onSettingsChange: (cfg) => this.applySettings(cfg),
+        });
 
-        /* ── Multi-player Setup ── */
         this.targetPlayers = 3;
-        this.defaultColors = ['#e83030', '#3080e8', '#2ecc71', '#f39c12'];
-        this.defaultNames  = ['Player 1', 'Player 2', 'Player 3', 'Player 4'];
-
-        this.track   = null;
-        this.cars    = [];
-        this.cameras = [];
-        this.players = [];
-
-        /* ── UI Elements Cache ── */
-        this.$ = {
-            loadingOverlay: document.getElementById('loadingOverlay'),
-            loadingBar: document.getElementById('loadingBar'),
-            loadingText: document.getElementById('loadingText'),
-            menu: document.getElementById('menu'),
-            countdown: document.getElementById('countdown'),
-            countdownText: document.getElementById('countdownText'),
-            hud: document.getElementById('hud'),
-            hudPanelsContainer: document.getElementById('hudPanelsContainer'),
-            minimapCanvas: document.getElementById('minimapCanvas'),
-            results: document.getElementById('results'),
-            resultsText: document.getElementById('resultsText'),
-            winnerTitle: document.getElementById('winnerTitle'),
-            raceTime: document.getElementById('raceTime'),
-            startBtn: document.getElementById('startBtn'),
-            forceStartBtn: document.getElementById('forceStartBtn'),
-            restartBtn: document.getElementById('restartBtn'),
-            menuBtn: document.getElementById('menuBtn'),
-            lapSelect: document.getElementById('lapSelect'),
-            lapNotify: document.getElementById('lapNotify'),
-            modeSelector: document.getElementById('modeSelector'),
-            slotsContainer: document.getElementById('slotsContainer'),
-            qrcode: document.getElementById('qrcode'),
-            connectUrlText: document.getElementById('connectUrlText'),
-            roomCodeDisplay: document.getElementById('roomCodeDisplay'),
-            hostConnHint: document.getElementById('hostConnHint'),
-            splitDividers: document.getElementById('splitDividers'),
-            pauseOverlay: document.getElementById('pauseOverlay'),
-            pauseBtn: document.getElementById('pauseBtn'),
-            resumeBtn: document.getElementById('resumeBtn'),
-            pauseRestartBtn: document.getElementById('pauseRestartBtn'),
-            pauseLobbyBtn: document.getElementById('pauseLobbyBtn'),
-            muteBtn: document.getElementById('muteBtn'),
-            qualityBtn: document.getElementById('qualityBtn'),
-            fullscreenBtn: document.getElementById('fullscreenBtn')
-        };
-        this.minimapCtx = this.$.minimapCanvas.getContext('2d');
-
-        /* ── Game State ── */
+        this.totalLaps = 3;
         this.state = 'loading';
         this.paused = false;
-        this.pauseStart = 0;
-        this.totalLaps = 3;
-        this.raceStart = 0;
-        this.cdValue = 3;
+        this.pauseStartMs = 0;
+        this.raceStartMs = 0;
         this.cdTimer = 0;
+        this.cdValue = 3;
+        this.accumDt = 0;
+        this.lastFrameMs = performance.now();
         this.lastTelemetryMs = 0;
-        this.roomCode = '';
+        this.lastStateBroadcastMs = 0;
+        this.wakeLock = null;
 
-        this.keyboard = new KeyboardInput();
-        this.clock = new THREE.Clock();
+        // FPS tracking
+        this.fpsFrames = 0;
+        this.fpsAccumSec = 0;
+        this.currentFps = 60;
+        this.avgFrameMs = 16.6;
 
-        this._bindUI();
-        window.addEventListener('resize', () => this._resize());
+        this.track = null;
+        this.currentTrackDef = getTrackById('daylight_gp');
+        this.cars = [];
+        this.players = [];
+
+        this.defaultColors = ['#e83030', '#3080e8', '#2ecc71', '#f39c12'];
+        this.defaultNames = ['Player 1', 'Player 2', 'Player 3', 'Player 4'];
+
+        window.addEventListener('resize', () => this._handleResize());
+        window.addEventListener('keydown', (e) => {
+            if (e.code === 'Escape' && (this.state === 'racing' || this.state === 'countdown')) {
+                this.togglePause();
+            } else if (e.code === 'F3') {
+                e.preventDefault();
+                this.hud.toggleDebugPanel();
+            }
+        });
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') this._requestWakeLock();
+        });
 
         this._boot();
     }
 
     async _boot() {
         await this.assets.preloadAll((done, total, key) => {
-            const pct = Math.round((done / total) * 100);
-            this.$.loadingBar.style.width = `${pct}%`;
-            this.$.loadingText.textContent = `Loaded ${key} (${done}/${total})`;
+            this.hud.setLoadingProgress(done, total, key);
         });
 
-        this.track = new Track(this.scene, this.assets);
-        this._initCarsAndPlayers(4);
-        this._syncCarVisibility();
-        this._resetCarPositions();
-        this._updateLobbySlotsUI();
+        this._initPlayersAndCars();
+        this._restoreSavedSlots();
+        const savedOpts = this._loadLobbyOpts();
+        if (savedOpts) this.hud.setLobbySelections(savedOpts);
 
-        this.airConsole = new AirConsoleHost(this);
+        this.loadTrack(savedOpts?.trackId || this.currentTrackDef.id);
+        this.setPlayerMode(savedOpts?.players || 3);
+
+        this.network = new AirConsoleHost({
+            onRoomReady: (code) => this.hud.setRoomInfo(code),
+            onNetworkError: (err) => this.hud.setRoomInfo(this.network?.roomCode || '----', `⚠️ Signaling error (${err}).`),
+            onPlayerRegister: (conn, data) => this._registerPlayer(conn, data),
+            onPlayerInput: (slot, inp) => {
+                if (this.players[slot]) this.players[slot].input = inp;
+            },
+            onPlayerPing: (slot, rtt) => {
+                if (this.players[slot]) {
+                    this.players[slot].ping = rtt;
+                    if (this.state === 'menu') this._refreshLobbyUI();
+                }
+            },
+            onPlayerDisconnect: (slot, conn) => this._handleDisconnect(slot, conn),
+            onPlayerLeave: (slot, conn) => this._handleLeave(slot, conn),
+            onLeaderAction: (action) => this._handleLeaderAction(action),
+        });
 
         this.state = 'menu';
-        this.$.loadingOverlay.style.display = 'none';
-        this.$.menu.style.display = 'flex';
-        this._resize();
-        this._loop();
+        this.hud.hideLoadingAndShowLobby();
+        this._requestWakeLock();
+
+        this.lastFrameMs = performance.now();
+        requestAnimationFrame((t) => this._loop(t));
     }
 
-    _applyQualitySettings() {
-        if (this.highQuality) {
-            this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-            this.renderer.shadowMap.enabled = true;
-            this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-        } else {
-            this.renderer.setPixelRatio(1);
-            this.renderer.shadowMap.enabled = false;
-        }
+    async _requestWakeLock() {
+        if (!('wakeLock' in navigator)) return;
+        try { this.wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
     }
 
-    _lights() {
-        this.scene.add(new THREE.HemisphereLight(0x8ec8f0, 0x3a7a3a, 0.65));
-        const sun = new THREE.DirectionalLight(0xfff5e0, 1.1);
-        sun.position.set(60, 90, 40);
-        sun.castShadow = true;
-        const s = sun.shadow;
-        s.mapSize.width = s.mapSize.height = 1024;
-        s.camera.near = 1; s.camera.far = 350;
-        s.camera.left = s.camera.bottom = -130;
-        s.camera.right = s.camera.top = 130;
-        s.bias = -0.0005;
-        this.scene.add(sun);
-        this.scene.add(new THREE.AmbientLight(0x404050, 0.35));
-    }
+    _initPlayersAndCars() {
+        for (let i = 0; i < 4; i++) {
+            const carType = CAR_TYPE_KEYS[i % CAR_TYPE_KEYS.length];
+            const car = new Car(this.renderer.scene, this.defaultColors[i], `P${i + 1}`, this.assets, carType);
+            car.respawnLateral = (i - 1.5) * 2.2;
+            car.onWallImpact = (impact) => {
+                this.sound.playBump(impact);
+                this.renderer.triggerShake(i, Math.min(0.8, impact * 0.018));
+                if (this.network) {
+                    this.network.sendToSlot(i, { type: 'vibrate', pattern: Math.min(180, Math.round(impact * 4)) });
+                }
+            };
+            car.onBoostStart = () => this.sound.playBoost();
+            car.onItemPickup = () => this.sound.playItemChime();
 
-    _initCarsAndPlayers(maxCount) {
-        this.cars = [];
-        this.cameras = [];
-        this.players = [];
-
-        for (let i = 0; i < maxCount; i++) {
-            const car = new Car(this.scene, this.defaultColors[i], `P${i + 1}`, this.assets);
-            car.onBarrierHit = () => this.sound.playBump();
-            const cam = new THREE.PerspectiveCamera(60, 1, 0.5, 600);
             this.cars.push(car);
-            this.cameras.push(cam);
             this.players.push({
                 slotIndex: i,
                 playerId: null,
                 name: this.defaultNames[i],
                 color: this.defaultColors[i],
+                carType,
                 isConnected: false,
                 conn: null,
-                input: { forward: false, backward: false, left: false, right: false }
+                ping: 0,
+                input: { forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0 },
             });
         }
     }
 
-    _syncCarVisibility() {
-        for (let i = 0; i < this.cars.length; i++) {
-            this.cars[i].mesh.visible = i < this.targetPlayers;
-        }
+    _saveSlots() {
+        try {
+            const payload = this.players.map(p => ({
+                playerId: p.playerId,
+                name: p.name,
+                color: p.color,
+                carType: p.carType,
+            }));
+            sessionStorage.setItem('cnimun_host_slots', JSON.stringify({ ts: Date.now(), slots: payload }));
+        } catch (e) {}
     }
 
-    _bindUI() {
-        this.$.startBtn.onclick      = () => this._startCountdown();
-        this.$.forceStartBtn.onclick = () => this._startCountdown();
-        this.$.restartBtn.onclick    = () => this._startCountdown();
-        this.$.menuBtn.onclick       = () => this._showMenu();
-        this.$.pauseBtn.onclick      = () => this._togglePause();
-        this.$.resumeBtn.onclick     = () => this._togglePause(false);
-        this.$.pauseRestartBtn.onclick = () => { this._togglePause(false); this._startCountdown(); };
-        this.$.pauseLobbyBtn.onclick = () => { this._togglePause(false); this._showMenu(); };
+    _restoreSavedSlots() {
+        try {
+            const raw = sessionStorage.getItem('cnimun_host_slots');
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (!parsed || Date.now() - parsed.ts > 60000 || !Array.isArray(parsed.slots)) return;
 
-        window.addEventListener('keydown', (e) => {
-            if (e.code === 'Escape' && (this.state === 'racing' || this.state === 'countdown')) {
-                this._togglePause();
-            }
-        });
-
-        this.$.muteBtn.onclick = () => {
-            this.sound.init();
-            const muted = this.sound.toggleMute();
-            this.$.muteBtn.textContent = muted ? '🔇' : '🔊';
-        };
-
-        this.$.qualityBtn.onclick = () => {
-            this.highQuality = !this.highQuality;
-            this._applyQualitySettings();
-            this.$.qualityBtn.textContent = this.highQuality ? '⚡ High' : '⚡ Low';
-        };
-
-        this.$.fullscreenBtn.onclick = () => {
-            if (!document.fullscreenElement) {
-                document.documentElement.requestFullscreen().catch(() => {});
-            } else {
-                document.exitFullscreen().catch(() => {});
-            }
-        };
-
-        this.$.modeSelector.addEventListener('click', (e) => {
-            const btn = e.target.closest('.mode-btn');
-            if (!btn) return;
-            document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            this.targetPlayers = parseInt(btn.dataset.players, 10);
-            this._syncCarVisibility();
-            this._resetCarPositions();
-            this._updateLobbySlotsUI();
-            this._checkStartReady();
-        });
-    }
-
-    /* ═══════════════ AIRCONSOLE LOBBY ═══════════════ */
-    onRoomReady(roomCode) {
-        this.roomCode = roomCode;
-        this.$.roomCodeDisplay.textContent = roomCode;
-
-        const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-        if (isLocalhost) {
-            this.$.hostConnHint.textContent = '⚠️ On localhost, phones cannot reach "localhost". Open via your PC Wi-Fi IP (e.g. http://192.168.x.x:3000) or deploy to cnimun.com!';
-            this.$.hostConnHint.style.color = '#fbbf24';
-        } else {
-            this.$.hostConnHint.textContent = 'Ready! Players can scan QR or enter Room Code.';
-            this.$.hostConnHint.style.color = '#34d399';
-        }
-
-        // Relative path resolution so this works at root (cnimun.com/) AND subfolders
-        const controllerUrl = new URL(`./controller.html?room=${roomCode}#room=${roomCode}`, window.location.href).href;
-
-        const cleanHost = window.location.host + window.location.pathname.replace(/\/(index\.html)?$/, '');
-        this.$.connectUrlText.textContent = `${cleanHost}/controller.html`;
-
-        this.$.qrcode.innerHTML = '';
-        if (window.QRCode) {
-            new window.QRCode(this.$.qrcode, {
-                text: controllerUrl,
-                width: 132,
-                height: 132,
-                colorDark: '#000000',
-                colorLight: '#ffffff',
-                correctLevel: window.QRCode.CorrectLevel.M
+            parsed.slots.forEach((s, i) => {
+                if (s && s.playerId && this.players[i]) {
+                    const p = this.players[i];
+                    p.playerId = s.playerId;
+                    p.name = s.name;
+                    p.color = s.color;
+                    p.carType = s.carType;
+                    p.isConnected = false;
+                    this.cars[i].setCarType(s.carType);
+                    this.cars[i].setColor(s.color);
+                    this.cars[i].setName(s.name);
+                }
             });
+
+            // Release any restored slot whose phone didn't return within 15s
+            setTimeout(() => {
+                let changed = false;
+                for (let i = 0; i < this.players.length; i++) {
+                    const p = this.players[i];
+                    if (this.state === 'menu' && p.playerId && !p.isConnected) {
+                        p.playerId = null;
+                        p.name = this.defaultNames[i];
+                        p.color = this.defaultColors[i];
+                        this.cars[i].setColor(p.color);
+                        this.cars[i].setName(`P${i + 1}`);
+                        changed = true;
+                    }
+                }
+                if (changed) this._refreshLobbyUI();
+            }, 15000);
+        } catch (e) {}
+    }
+
+    _saveLobbyOpts() {
+        try {
+            sessionStorage.setItem('cnimun_host_lobby_opts', JSON.stringify({
+                players: this.targetPlayers,
+                trackId: this.currentTrackDef.id,
+                laps: this.hud.getSelectedLaps(),
+                bots: this.hud.getBotDifficulty(),
+                catchup: this.hud.isCatchupEnabled(),
+            }));
+        } catch (e) {}
+    }
+
+    _loadLobbyOpts() {
+        try {
+            const raw = sessionStorage.getItem('cnimun_host_lobby_opts');
+            return raw ? JSON.parse(raw) : null;
+        } catch (e) {
+            return null;
         }
-
-        this._checkStartReady();
     }
 
-    onHostNetworkError(errType) {
-        this.$.hostConnHint.textContent = `⚠️ Signaling error (${errType}). Refresh if phones cannot connect.`;
-        this.$.hostConnHint.style.color = '#f87171';
+    loadTrack(trackId) {
+        if (this.track) {
+            this.track.dispose();
+            this.track = null;
+        }
+        this.currentTrackDef = getTrackById(trackId);
+        this.renderer.applyTheme(this.currentTrackDef);
+        const tier = this.renderer.qualityTier;
+        const density = tier === 'low' ? 0.45 : tier === 'medium' ? 0.8 : 1.0;
+        this.track = new Track(this.renderer.scene, this.currentTrackDef, this.assets, { treeDensity: density });
+        this._resetCarsToGrid();
+        this._saveLobbyOpts();
     }
 
-    _dedupeName(rawName, ignoreSlot = -1) {
-        const base = (rawName || 'Player').trim().slice(0, 12) || 'Player';
+    setPlayerMode(count) {
+        this.targetPlayers = count;
+        for (let i = 0; i < 4; i++) {
+            this.cars[i].active = i < count;
+            this.cars[i].mesh.visible = i < count;
+        }
+        this._resetCarsToGrid();
+        this._refreshLobbyUI();
+        this._saveLobbyOpts();
+    }
+
+    applySettings(cfg) {
+        if (typeof cfg.volume === 'number') this.sound.setMasterVolume(cfg.volume);
+        if (typeof cfg.sound === 'boolean') this.sound.setSoundEnabled(cfg.sound);
+        if (typeof cfg.music === 'boolean') this.sound.setMusicEnabled(cfg.music);
+        if (cfg.quality && cfg.quality !== this.renderer.qualityTier) {
+            this.renderer.applyQuality(cfg.quality);
+            if (this.state === 'menu') {
+                this.loadTrack(this.currentTrackDef.id);
+            }
+        }
+    }
+
+    /* ═══════════════ NETWORK REGISTRATION & RECONNECT ═══════════════ */
+    _dedupeName(rawName, ignoreSlot) {
         const used = new Set();
         for (let i = 0; i < this.targetPlayers; i++) {
             if (i !== ignoreSlot && (this.players[i].isConnected || this.players[i].playerId)) {
                 used.add(this.players[i].name.toLowerCase());
             }
         }
-        if (!used.has(base.toLowerCase())) return base;
+        if (!used.has(rawName.toLowerCase())) return rawName;
         let n = 2;
-        while (used.has(`${base} (${n})`.toLowerCase())) n++;
-        return `${base} (${n})`;
+        while (used.has(`${rawName} (${n})`.toLowerCase())) n++;
+        return `${rawName} (${n})`;
     }
 
-    _dedupeColor(requestedHex, ignoreSlot = -1) {
-        const normReq = (requestedHex || '#e83030').toLowerCase();
+    _dedupeColor(hex, ignoreSlot) {
         const used = new Set();
         for (let i = 0; i < this.targetPlayers; i++) {
             if (i !== ignoreSlot && (this.players[i].isConnected || this.players[i].playerId)) {
                 used.add(this.players[i].color.toLowerCase());
             }
         }
-        if (!used.has(normReq)) return normReq;
+        if (!used.has(hex.toLowerCase())) return hex;
         for (const c of COLOR_PALETTE) {
             if (!used.has(c.toLowerCase())) return c;
         }
-        return normReq;
+        return hex;
     }
 
-    registerPlayer(conn, data) {
-        const pid = data.playerId || conn.peer;
-
-        // 1. Check if this playerId is reconnecting to an existing reserved slot
+    _registerPlayer(conn, data) {
+        // 1. Reconnect to reserved slot if same playerId
         for (let i = 0; i < this.targetPlayers; i++) {
-            if (this.players[i].playerId === pid) {
-                const p = this.players[i];
+            const p = this.players[i];
+            if (p.playerId === data.playerId) {
                 p.isConnected = true;
                 p.conn = conn;
-                p.input = { forward: false, backward: false, left: false, right: false };
-                this._updateLobbySlotsUI();
-                this._checkStartReady();
-                this._updateHUDDisconnectAlerts();
-                return { ok: true, slotIndex: i, name: p.name, color: p.color, reconnected: true };
+                p.input = { forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0 };
+                this._refreshLobbyUI();
+                return {
+                    ok: true,
+                    slotIndex: i,
+                    name: p.name,
+                    color: p.color,
+                    carType: p.carType,
+                    reconnected: true,
+                    gameState: this.state,
+                };
             }
         }
 
-        // 2. Find an open slot (unoccupied, or disconnected if in lobby)
+        // 1b. Mid-race reconnect if player closed & reopened tab (match disconnected slot by name, or sole disconnected slot)
+        if (this.state !== 'menu') {
+            const disconnected = [];
+            for (let i = 0; i < this.targetPlayers; i++) {
+                const p = this.players[i];
+                if (!p.isConnected && !this.cars[i].isBot && p.playerId) {
+                    disconnected.push(i);
+                }
+            }
+            let reclaimIdx = disconnected.find(i => this.players[i].name.toLowerCase() === data.name.toLowerCase());
+            if (reclaimIdx === undefined && disconnected.length === 1) {
+                reclaimIdx = disconnected[0];
+            }
+            if (reclaimIdx !== undefined) {
+                const p = this.players[reclaimIdx];
+                p.playerId = data.playerId;
+                p.isConnected = true;
+                p.conn = conn;
+                p.input = { forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0 };
+                this._refreshLobbyUI();
+                return {
+                    ok: true,
+                    slotIndex: reclaimIdx,
+                    name: p.name,
+                    color: p.color,
+                    carType: p.carType,
+                    reconnected: true,
+                    gameState: this.state,
+                };
+            }
+        }
+
+        // 2. If race is already running and no open human slot, offer spectator wait
+        if (this.state !== 'menu') {
+            return {
+                ok: false,
+                spectator: true,
+                reason: 'Race in progress! Wait for the next race or watch the TV screen.',
+            };
+        }
+
+        // 3. Assign first open slot in lobby
         for (let i = 0; i < this.targetPlayers; i++) {
             const p = this.players[i];
-            const canTake = !p.isConnected && (this.state === 'menu' || !p.playerId);
-            if (canTake) {
+            if (!p.isConnected && !p.playerId) {
                 const cleanName = this._dedupeName(data.name, i);
                 const cleanColor = this._dedupeColor(data.color, i);
+                const carType = data.carType || p.carType;
 
                 p.isConnected = true;
-                p.playerId = pid;
+                p.playerId = data.playerId;
                 p.conn = conn;
                 p.name = cleanName;
                 p.color = cleanColor;
-                p.input = { forward: false, backward: false, left: false, right: false };
+                p.carType = carType;
+                p.input = { forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0 };
 
+                this.cars[i].setCarType(carType);
                 this.cars[i].setColor(cleanColor);
                 this.cars[i].setName(cleanName);
+                this.cars[i].isBot = false;
 
-                this._updateLobbySlotsUI();
-                this._checkStartReady();
-                return { ok: true, slotIndex: i, name: cleanName, color: cleanColor, reconnected: false };
+                this._refreshLobbyUI();
+                return {
+                    ok: true,
+                    slotIndex: i,
+                    name: cleanName,
+                    color: cleanColor,
+                    carType,
+                    reconnected: false,
+                    gameState: this.state,
+                };
             }
         }
 
-        return { ok: false, reason: `Room is full (${this.targetPlayers}/${this.targetPlayers} players joined).` };
+        return { ok: false, spectator: false, reason: `Room is full (${this.targetPlayers}/${this.targetPlayers} players joined).` };
     }
 
-    handlePlayerDisconnect(slotIndex, conn) {
-        const p = this.players[slotIndex];
+    _handleDisconnect(slot, conn) {
+        const p = this.players[slot];
         if (!p || (conn && p.conn && p.conn !== conn)) return;
-
         p.isConnected = false;
         p.conn = null;
-        p.input = { forward: false, backward: false, left: false, right: false };
+        p.input = { forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0 };
 
         if (this.state === 'menu') {
             p.playerId = null;
-            p.name = this.defaultNames[slotIndex];
-            p.color = this.defaultColors[slotIndex];
-            this.cars[slotIndex].setColor(p.color);
-            this.cars[slotIndex].setName(`P${slotIndex + 1}`);
+            p.name = this.defaultNames[slot];
+            p.color = this.defaultColors[slot];
+            this.cars[slot].setColor(p.color);
+            this.cars[slot].setName(`P${slot + 1}`);
         }
-
-        this._updateLobbySlotsUI();
-        this._checkStartReady();
-        this._updateHUDDisconnectAlerts();
+        this._refreshLobbyUI();
     }
 
-    setPlayerInput(slotIndex, input) {
-        if (this.players[slotIndex]) {
-            this.players[slotIndex].input = input;
-        }
+    _handleLeave(slot, conn) {
+        const p = this.players[slot];
+        if (!p || (conn && p.conn && p.conn !== conn)) return;
+        p.isConnected = false;
+        p.conn = null;
+        p.playerId = null;
+        p.name = this.defaultNames[slot];
+        p.color = this.defaultColors[slot];
+        p.input = { forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0 };
+        this.cars[slot].setColor(p.color);
+        this.cars[slot].setName(`P${slot + 1}`);
+        this._refreshLobbyUI();
     }
 
-    _updateLobbySlotsUI() {
-        this.$.slotsContainer.innerHTML = '';
-        for (let i = 0; i < this.targetPlayers; i++) {
-            const p = this.players[i];
-            const card = document.createElement('div');
-            const isReserved = !p.isConnected && !!p.playerId;
-            card.className = `player-slot-card ${p.isConnected ? 'connected' : ''} ${isReserved ? 'disconnected-mid' : ''}`;
-            if (p.isConnected) {
-                card.style.borderColor = p.color;
+    _handleLeaderAction(action) {
+        if (action === 'start' && this.state === 'menu') {
+            if (!this.hud.$.startBtn.disabled || this.hud.getBotDifficulty() !== 'off') {
+                this.startCountdown();
             }
-
-            let statusText = 'Waiting for phone...';
-            if (p.isConnected) statusText = '📱 Connected';
-            else if (isReserved) statusText = '📡 Reconnecting...';
-
-            card.innerHTML = `
-                <span class="slot-tag" style="background:${p.color}">P${i + 1}</span>
-                <span class="slot-name">${this._escapeHtml(p.name)}</span>
-                <span class="slot-status">${statusText}</span>
-            `;
-            this.$.slotsContainer.appendChild(card);
+        } else if (action === 'restart' && (this.state === 'finished' || this.paused)) {
+            this.togglePause(false);
+            this.startCountdown();
+        } else if (action === 'lobby' && (this.state === 'finished' || this.paused || this.state === 'racing')) {
+            this.togglePause(false);
+            this.showLobby();
+        } else if (action === 'pause') {
+            this.togglePause(true);
+        } else if (action === 'resume') {
+            this.togglePause(false);
         }
     }
 
-    _checkStartReady() {
-        const connectedCount = this.players.slice(0, this.targetPlayers).filter(p => p.isConnected).length;
-        const allReady = connectedCount === this.targetPlayers;
-        this.$.startBtn.disabled = !allReady;
-        if (allReady) {
-            this.$.startBtn.textContent = `🏁 START RACE (${connectedCount}/${this.targetPlayers} Ready!)`;
-        } else {
-            this.$.startBtn.textContent = `⏳ WAITING FOR PLAYERS (${connectedCount}/${this.targetPlayers})`;
-        }
+    _refreshLobbyUI() {
+        this.hud.renderLobbySlots(this.players, this.targetPlayers, this.hud.getBotDifficulty());
+        this._saveLobbyOpts();
+        this._saveSlots();
     }
 
-    _escapeHtml(str) {
-        const div = document.createElement('div');
-        div.textContent = str;
-        return div.innerHTML;
-    }
-
-    /* ═══════════════ RACE FLOW ═══════════════ */
-    _resetCarPositions() {
+    /* ═══════════════ RACE LIFECYCLE ═══════════════ */
+    _resetCarsToGrid() {
         if (!this.track) return;
-        const startPoints = this.track.getStartPositions(this.targetPlayers);
-        for (let i = 0; i < this.targetPlayers; i++) {
-            this.cars[i].reset(startPoints[i].position, startPoints[i].heading);
-            this._snapCam(this.cameras[i], this.cars[i]);
+        const starts = this.track.getStartPositions(this.targetPlayers);
+        const botDiff = this.hud.getBotDifficulty();
+        const skill = BOT_SKILLS[botDiff] || 0.86;
+
+        for (let i = 0; i < 4; i++) {
+            const car = this.cars[i];
+            const p = this.players[i];
+            if (i < this.targetPlayers) {
+                car.active = true;
+                const isBot = !p.isConnected && !p.playerId && botDiff !== 'off';
+                car.isBot = isBot;
+                car.botSkill = skill;
+                car.setName(isBot ? `Bot ${i + 1}` : p.name);
+                car.reset(starts[i].position, starts[i].heading, this.track);
+            } else {
+                car.active = false;
+                car.mesh.visible = false;
+            }
         }
+        this.renderer.snapChaseCameras(this.cars, this.targetPlayers);
     }
 
-    _startCountdown() {
+    startCountdown() {
         this.sound.init();
         this.paused = false;
-        this.totalLaps = parseInt(this.$.lapSelect.value, 10);
-        this._syncCarVisibility();
-        this._resetCarPositions();
-        this._buildHUDPanels();
-        this._updateDividers();
+        this.totalLaps = this.hud.getSelectedLaps();
+        this._resetCarsToGrid();
+
+        const viewports = computeViewportRects(this.targetPlayers, window.innerWidth, window.innerHeight);
+        this.hud.buildRaceHUD(this.players, this.cars, this.targetPlayers, this.totalLaps, viewports);
 
         this.state = 'countdown';
         this.cdValue = 3;
-        this.cdTimer = 0;
-
-        this.$.menu.style.display         = 'none';
-        this.$.results.style.display      = 'none';
-        this.$.pauseOverlay.style.display = 'none';
-        this.$.countdown.style.display    = 'flex';
-        this.$.hud.style.display          = 'block';
-        this.$.pauseBtn.style.display     = 'inline-block';
-        this.$.countdownText.textContent  = '3';
-        this.$.raceTime.textContent       = '0:00.00';
-
+        this.countdownStartMs = performance.now();
+        this.hud.showCountdown('3');
         this.sound.playCountdownBeep(false);
-        this.airConsole.broadcast({ type: 'vibrate', pattern: 150 });
-    }
-
-    _togglePause(forceState) {
-        if (this.state !== 'racing' && this.state !== 'countdown') return;
-        const nextPaused = typeof forceState === 'boolean' ? forceState : !this.paused;
-        if (nextPaused === this.paused) return;
-
-        this.paused = nextPaused;
-        if (this.paused) {
-            this.pauseStart = performance.now();
-            this.sound.stopEngine();
-            this.$.pauseOverlay.style.display = 'flex';
-        } else {
-            const pauseDur = performance.now() - this.pauseStart;
-            if (this.state === 'racing') {
-                this.raceStart += pauseDur;
-                this.sound.startEngine();
-            }
-            this.$.pauseOverlay.style.display = 'none';
-        }
+        this._broadcastState('countdown', { count: 3 });
+        if (this.network) this.network.broadcast({ type: 'vibrate', pattern: 140 });
     }
 
     _go() {
         this.state = 'racing';
-        this.raceStart = performance.now();
-        this.$.countdown.style.display = 'none';
+        this.raceStartMs = performance.now();
+        this.hud.hideCountdown();
         this.sound.playCountdownBeep(true);
-        if (!this.paused) this.sound.startEngine();
-        this.airConsole.broadcast({ type: 'vibrate', pattern: [100, 50, 200] });
+        this.sound.startRaceLoops(this.targetPlayers);
+        this._broadcastState('racing');
+        if (this.network) this.network.broadcast({ type: 'vibrate', pattern: [100, 50, 180] });
     }
 
-    _showMenu() {
-        this.sound.stopEngine();
+    togglePause(forceState) {
+        if (this.state !== 'racing' && this.state !== 'countdown') return;
+        const next = typeof forceState === 'boolean' ? forceState : !this.paused;
+        if (next === this.paused) return;
+
+        this.paused = next;
+        this.hud.showPause(next);
+        if (next) {
+            this.pauseStartMs = performance.now();
+            this.sound.stopRaceLoops();
+            this._broadcastState('paused');
+        } else {
+            const pauseDur = performance.now() - this.pauseStartMs;
+            if (this.state === 'countdown') {
+                this.countdownStartMs += pauseDur;
+            } else if (this.state === 'racing') {
+                this.raceStartMs += pauseDur;
+                this.sound.startRaceLoops(this.targetPlayers);
+            }
+            this._broadcastState(this.state);
+        }
+    }
+
+    showLobby() {
+        this.sound.stopRaceLoops();
         this.paused = false;
         this.state = 'menu';
 
-        // Clear disconnected mid-race reservations when returning to lobby
         for (let i = 0; i < this.players.length; i++) {
             const p = this.players[i];
             if (!p.isConnected && p.playerId) {
@@ -638,437 +534,257 @@ class Game {
                 this.cars[i].setColor(p.color);
                 this.cars[i].setName(`P${i + 1}`);
             }
+            this.cars[i].isBot = false;
         }
 
-        this.$.menu.style.display         = 'flex';
-        this.$.countdown.style.display    = 'none';
-        this.$.hud.style.display          = 'none';
-        this.$.results.style.display      = 'none';
-        this.$.pauseOverlay.style.display = 'none';
-        this.$.pauseBtn.style.display     = 'none';
-        this.$.splitDividers.innerHTML    = '';
-        this._updateLobbySlotsUI();
-        this._checkStartReady();
+        this.hud.showLobby();
+        this._resetCarsToGrid();
+        this._refreshLobbyUI();
+        this._broadcastState('lobby');
     }
 
-    _finish() {
+    _finishRace() {
         this.state = 'finished';
         this.paused = false;
-        this.$.pauseBtn.style.display = 'none';
-        this.$.pauseOverlay.style.display = 'none';
-        this.sound.stopEngine();
+        this.sound.stopRaceLoops();
         this.sound.playFinishFanfare();
 
-        const activeCars = this.cars.slice(0, this.targetPlayers);
-        const ranked = activeCars
+        const ranked = this.cars
+            .slice(0, this.targetPlayers)
             .map((car, idx) => ({ car, idx, player: this.players[idx] }))
             .sort((a, b) => b.car.getRaceProgress(this.track) - a.car.getRaceProgress(this.track));
 
-        const winner = ranked[0].car;
-        this.$.winnerTitle.textContent = `🏆 ${winner.name} WINS!`;
-
-        let rowsHtml = '';
-        ranked.forEach((entry, rankIdx) => {
-            const totalStr = entry.car.finished ? this._fmt(entry.car.finishTime) : 'DNF';
-            const bestStr = entry.car.bestLapTime < Infinity ? this._fmt(entry.car.bestLapTime) : '--';
-            rowsHtml += `
-                <tr>
-                    <td><strong>#${rankIdx + 1}</strong></td>
-                    <td><span class="color-dot" style="background:${entry.player.color}"></span>${this._escapeHtml(entry.car.name)}</td>
-                    <td>${totalStr}</td>
-                    <td>${bestStr}</td>
-                </tr>
-            `;
-        });
-
-        this.$.resultsText.innerHTML = `
-            <div class="winner-line">🥇 ${this._escapeHtml(winner.name)} takes the checkered flag!</div>
-            <table class="results-table">
-                <thead><tr><th>Pos</th><th>Driver</th><th>Total Time</th><th>Best Lap</th></tr></thead>
-                <tbody>${rowsHtml}</tbody>
-            </table>
-        `;
-        this.$.results.style.display = 'flex';
-    }
-
-    /* ═══════════════ HUD & SPLIT-SCREEN LAYOUT ═══════════════ */
-    _buildHUDPanels() {
-        const container = this.$.hudPanelsContainer;
-        container.innerHTML = '';
-
-        for (let i = 0; i < this.targetPlayers; i++) {
-            const p = this.players[i];
-            const panel = document.createElement('div');
-            panel.className = `hud-panel hud-p${i + 1}`;
-            panel.id = `hudPanel${i}`;
-            panel.innerHTML = `
-                <div class="player-tag">
-                    <span><strong style="color:${p.color};">P${i + 1}</strong> ${this._escapeHtml(p.name)}</span>
-                    <span class="pos-pill" id="posVal${i}">1st</span>
-                </div>
-                <div class="hud-row">
-                    <span class="hud-label">Speed</span>
-                    <span class="hud-value"><span id="spdVal${i}">0</span> km/h</span>
-                </div>
-                <div class="hud-row">
-                    <span class="hud-label">Lap</span>
-                    <span class="hud-value"><span id="lapVal${i}">1</span> / ${this.totalLaps}</span>
-                </div>
-                <div id="wwAlert${i}" class="hud-alert alert-wrongway" style="display:none;">⚠️ WRONG WAY</div>
-                <div id="dcAlert${i}" class="hud-alert alert-offline" style="display:none;">📡 DISCONNECTED</div>
-            `;
-            container.appendChild(panel);
-        }
-        this._positionHUDPanels();
-        this._updateHUDDisconnectAlerts();
-    }
-
-    _updateHUDDisconnectAlerts() {
-        for (let i = 0; i < this.targetPlayers; i++) {
-            const dcEl = document.getElementById(`dcAlert${i}`);
-            if (!dcEl) continue;
-            const p = this.players[i];
-            const lostPhone = !!p.playerId && !p.isConnected;
-            dcEl.style.display = lostPhone ? 'block' : 'none';
-        }
-    }
-
-    _positionHUDPanels() {
-        const N = this.targetPlayers;
-        for (let i = 0; i < N; i++) {
-            const p = document.getElementById(`hudPanel${i}`);
-            if (!p) continue;
-            p.style.top = ''; p.style.bottom = ''; p.style.left = ''; p.style.right = '';
-
-            if (N === 2) {
-                if (i === 0) { p.style.top = '12px'; p.style.left = '12px'; }
-                if (i === 1) { p.style.top = '54px'; p.style.right = '12px'; }
-            } else if (N === 3 || N === 4) {
-                if (i === 0) { p.style.top = '12px'; p.style.left = '12px'; }
-                if (i === 1) { p.style.top = '54px'; p.style.right = '12px'; }
-                if (i === 2) { p.style.bottom = '12px'; p.style.left = '12px'; }
-                if (i === 3) { p.style.bottom = '12px'; p.style.right = '12px'; }
-            }
-        }
-
-        const mm = this.$.minimapCanvas;
-        if (N === 4) {
-            mm.style.top = '50%';
-            mm.style.bottom = 'auto';
-            mm.style.transform = 'translate(-50%, -50%)';
-        } else {
-            mm.style.top = 'auto';
-            mm.style.bottom = '12px';
-            mm.style.transform = 'translateX(-50%)';
-        }
-    }
-
-    _updateDividers() {
-        const d = this.$.splitDividers;
-        d.innerHTML = '';
-        const N = this.targetPlayers;
-
-        if (N === 2) {
-            d.innerHTML = '<div class="divider-v" style="left:50%;"></div>';
-        } else if (N === 3) {
-            d.innerHTML = `
-                <div class="divider-v" style="left:50%; height:50%; bottom:auto;"></div>
-                <div class="divider-h" style="top:50%;"></div>
-            `;
-        } else if (N === 4) {
-            d.innerHTML = `
-                <div class="divider-v" style="left:50%;"></div>
-                <div class="divider-h" style="top:50%;"></div>
-            `;
-        }
-    }
-
-    _drawMinimap() {
-        if (!this.track) return;
-        const ctx = this.minimapCtx;
-        const w = 120, h = 120;
-        ctx.clearRect(0, 0, w, h);
-
-        // Track bounds: X in [-170, 90], Z in [-130, 135] -> center (-40, 2.5), span ~265
-        const toMini = (x, z) => ({
-            mx: ((x + 175) / 270) * (w - 16) + 8,
-            my: ((z + 135) / 275) * (h - 16) + 8,
-        });
-
-        ctx.beginPath();
-        for (let i = 0; i < this.track.pts.length; i += 6) {
-            const pt = toMini(this.track.pts[i].x, this.track.pts[i].z);
-            if (i === 0) ctx.moveTo(pt.mx, pt.my);
-            else ctx.lineTo(pt.mx, pt.my);
-        }
-        ctx.closePath();
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-        ctx.lineWidth = 4;
-        ctx.stroke();
-
-        // Draw cars
-        for (let i = 0; i < this.targetPlayers; i++) {
-            const car = this.cars[i];
-            const pt = toMini(car.position.x, car.position.z);
-            ctx.beginPath();
-            ctx.arc(pt.mx, pt.my, 4.5, 0, Math.PI * 2);
-            ctx.fillStyle = this.players[i].color;
-            ctx.fill();
-            ctx.strokeStyle = '#fff';
-            ctx.lineWidth = 1.2;
-            ctx.stroke();
-        }
-    }
-
-    /* ═══════════════ CAMERAS & COLLISION ═══════════════ */
-    _camTarget(car) {
-        const fwd = new THREE.Vector3(Math.sin(car.heading), 0, Math.cos(car.heading));
-        return car.position.clone().sub(fwd.clone().multiplyScalar(14)).add(new THREE.Vector3(0, 7, 0));
-    }
-
-    _snapCam(cam, car) {
-        cam.position.copy(this._camTarget(car));
-        const look = car.position.clone().add(
-            new THREE.Vector3(Math.sin(car.heading) * 10, 1, Math.cos(car.heading) * 10)
-        );
-        cam.lookAt(look);
-    }
-
-    _followCam(cam, car, dt) {
-        const target = this._camTarget(car);
-        const lerpF = 1 - Math.pow(0.004, dt);
-        cam.position.lerp(target, lerpF);
-
-        const look = car.position.clone().add(
-            new THREE.Vector3(Math.sin(car.heading) * 10, 1.2, Math.cos(car.heading) * 10)
-        );
-        cam.lookAt(look);
-
-        const baseFOV = 58;
-        const boost = 16 * Math.min(Math.abs(car.speed) / car.maxSpeed, 1);
-        cam.fov = baseFOV + boost;
-        cam.updateProjectionMatrix();
-    }
-
-    _handleMultiCarCollisions() {
-        const N = this.targetPlayers;
-        for (let i = 0; i < N; i++) {
-            for (let j = i + 1; j < N; j++) {
-                const c1 = this.cars[i], c2 = this.cars[j];
-                const dx = c1.position.x - c2.position.x;
-                const dz = c1.position.z - c2.position.z;
-                const dist = Math.sqrt(dx * dx + dz * dz);
-                const minD = 2.8;
-
-                if (dist < minD && dist > 0.001) {
-                    const push = (minD - dist) * 0.55;
-                    const nx = dx / dist, nz = dz / dist;
-                    c1.position.x += nx * push; c1.position.z += nz * push;
-                    c2.position.x -= nx * push; c2.position.z -= nz * push;
-                    if (Math.abs(c1.speed - c2.speed) > 10) {
-                        this.sound.playBump();
-                    }
-                    const avg = (c1.speed + c2.speed) * 0.5;
-                    c1.speed = avg * 0.75;
-                    c2.speed = avg * 0.75;
+        // Check if any car set a new best lap track record
+        let newRecord = null;
+        for (const entry of ranked) {
+            if (entry.car.bestLapTime < Infinity) {
+                if (this.hud.saveTrackRecordIfFaster(this.currentTrackDef.id, entry.car.bestLapTime, entry.car.name)) {
+                    newRecord = { timeMs: entry.car.bestLapTime, name: entry.car.name };
                 }
             }
         }
+
+        this.hud.showResults(ranked, newRecord);
+
+        // Send personalized results to each controller
+        ranked.forEach((entry, rankIdx) => {
+            if (this.network) {
+                this.network.sendToSlot(entry.idx, {
+                    type: 'state',
+                    state: 'finished',
+                    pos: rankIdx + 1,
+                    totalTime: entry.car.finished ? entry.car.finishTime : 0,
+                    bestLap: entry.car.bestLapTime < Infinity ? entry.car.bestLapTime : 0,
+                    winnerName: ranked[0].car.name,
+                });
+            }
+        });
     }
 
-    _notify(text) {
-        const el = this.$.lapNotify;
-        el.textContent = text;
-        el.style.display = 'block';
-        el.style.animation = 'none';
-        void el.offsetWidth;
-        el.style.animation = 'notifySlide 1.8s ease-out forwards';
-        clearTimeout(this._notifyTimer);
-        this._notifyTimer = setTimeout(() => el.style.display = 'none', 2000);
+    _broadcastState(state, extra = {}) {
+        if (this.network) {
+            this.network.broadcast({ type: 'state', state, ...extra });
+        }
     }
 
-    _fmt(ms) {
-        const s = Math.floor(ms / 1000), m = Math.floor(s / 60);
-        return `${m}:${(s % 60).toString().padStart(2,'0')}.${Math.floor((ms%1000)/10).toString().padStart(2,'0')}`;
+    _handleResize() {
+        this.renderer.resize();
+        if (this.state !== 'menu' && this.state !== 'loading') {
+            const viewports = computeViewportRects(this.targetPlayers, window.innerWidth, window.innerHeight);
+            this.hud.layoutRaceHUD(this.targetPlayers, viewports);
+        }
     }
 
-    _resize() {
-        const w = window.innerWidth, h = window.innerHeight;
-        this.renderer.setSize(w, h);
-        this._positionHUDPanels();
-    }
+    /* ═══════════════ FIXED-TIMESTEP 1/120s MAIN LOOP ═══════════════ */
+    _loop(nowMs) {
+        requestAnimationFrame((t) => this._loop(t));
 
-    /* ═══════════════ MAIN TICK ═══════════════ */
-    _loop() {
-        requestAnimationFrame(() => this._loop());
-        const dt = Math.min(this.clock.getDelta(), 0.06);
+        const rawDt = Math.max(0, (nowMs - this.lastFrameMs) / 1000);
+        this.lastFrameMs = nowMs;
+
+        // FPS averaging
+        this.fpsFrames++;
+        this.fpsAccumSec += rawDt;
+        if (this.fpsAccumSec >= 0.5) {
+            this.currentFps = this.fpsFrames / this.fpsAccumSec;
+            this.avgFrameMs = (this.fpsAccumSec / this.fpsFrames) * 1000;
+            this.fpsFrames = 0;
+            this.fpsAccumSec = 0;
+        }
+
+        const dt = Math.min(rawDt, TUNING.MAX_ACCUM_DT);
+
+        // Input watchdog zeroes stuck disconnected packets
+        if (this.network) {
+            this.network.runInputWatchdog(nowMs, (slot) => {
+                if (this.players[slot]) {
+                    this.players[slot].input = {
+                        forward: false, backward: false, left: false, right: false, drift: false, respawn: false, steer: 0,
+                    };
+                }
+            });
+        }
+
+        // Showcase orbit camera in lobby
+        if (this.state === 'menu') {
+            if (this.track) this.track.updateDynamicProps(dt, nowMs / 1000);
+            this.renderer.renderShowcase(this.track, dt);
+            this.hud.updateStatsAndDebug(
+                this.currentFps, this.avgFrameMs, this.renderer.qualityTier,
+                this.network?.roomCode || '----', this.players, this.cars, this.targetPlayers
+            );
+            return;
+        }
+
+        const viewports = computeViewportRects(this.targetPlayers, window.innerWidth, window.innerHeight);
 
         if (this.paused) {
-            this._renderMultiSplit();
+            this.renderer.renderSplitScreen(this.targetPlayers, viewports);
             return;
         }
 
         if (this.state === 'countdown') {
-            this.cdTimer += dt;
-            const v = 3 - Math.floor(this.cdTimer);
+            const elapsedCd = (nowMs - this.countdownStartMs) / 1000;
+            const v = 3 - Math.floor(elapsedCd);
             if (v !== this.cdValue && v >= 0) {
                 this.cdValue = v;
-                this.$.countdownText.textContent = v === 0 ? 'GO!' : String(v);
-                this.$.countdownText.style.animation = 'none';
-                void this.$.countdownText.offsetWidth;
-                this.$.countdownText.style.animation = 'countPop 0.4s cubic-bezier(.17,.67,.35,1.5)';
-                if (v > 0) this.sound.playCountdownBeep(false);
+                this.hud.showCountdown(v === 0 ? 'GO!' : String(v));
+                if (v > 0) {
+                    this.sound.playCountdownBeep(false);
+                    this._broadcastState('countdown', { count: v });
+                }
             }
-            if (this.cdTimer >= 3.2) this._go();
-            for (let i = 0; i < this.targetPlayers; i++) {
-                this._followCam(this.cameras[i], this.cars[i], dt);
-            }
+            if (elapsedCd >= 3.2) this._go();
+            this.renderer.updateChaseCamerasAndEffects(this.cars, this.targetPlayers, dt, viewports);
+            this.renderer.renderSplitScreen(this.targetPlayers, viewports);
+            return;
         }
 
-        if (this.state === 'racing') {
-            const now = performance.now();
-            const t = now - this.raceStart;
-            const kbP1 = this.keyboard.p1();
-            const kbP2 = this.keyboard.p2();
+        if (this.state === 'racing' || this.state === 'finished') {
+            const elapsedRaceMs = nowMs - this.raceStartMs;
+            if (this.track) this.track.updateDynamicProps(dt, nowMs / 1000);
 
-            let topSpeedRatio = 0;
+            // Fixed-timestep physics substeps (1/120 s)
+            this.accumDt += dt;
+            const fixedDt = TUNING.FIXED_DT;
+            const catchupOn = this.hud.isCatchupEnabled();
 
+            while (this.accumDt >= fixedDt) {
+                // Compute rankings once per substep for mild catch-up bonus
+                const progs = [];
+                for (let i = 0; i < this.targetPlayers; i++) {
+                    progs.push({ i, prog: this.cars[i].getRaceProgress(this.track) });
+                }
+                progs.sort((a, b) => b.prog - a.prog);
+
+                for (let r = 0; r < progs.length; r++) {
+                    const idx = progs[r].i;
+                    const car = this.cars[idx];
+                    const bonus = catchupOn && this.targetPlayers > 1
+                        ? (r / (this.targetPlayers - 1)) * TUNING.CATCHUP_MAX_BONUS
+                        : 0;
+                    const merged = this.input.mergeInputs(this.players[idx].input, idx);
+                    car.stepPhysics(fixedDt, merged, this.track, elapsedRaceMs, bonus);
+                }
+
+                resolveCarCollisions(this.cars, this.targetPlayers, (i, j, impact) => {
+                    this.sound.playBump(impact);
+                    this.renderer.triggerShake(i, Math.min(0.6, impact * 0.015));
+                    this.renderer.triggerShake(j, Math.min(0.6, impact * 0.015));
+                    if (this.network) {
+                        const pat = Math.min(120, Math.round(impact * 3));
+                        this.network.sendToSlot(i, { type: 'vibrate', pattern: pat });
+                        this.network.sendToSlot(j, { type: 'vibrate', pattern: pat });
+                    }
+                });
+
+                this.accumDt -= fixedDt;
+            }
+
+            const alpha = this.accumDt / fixedDt;
             for (let i = 0; i < this.targetPlayers; i++) {
-                const car = this.cars[i];
-                const p = this.players[i];
-                const touchInput = p.input;
+                this.cars[i].syncRender(alpha, dt);
+            }
 
-                const effectiveInput = {
-                    forward:  touchInput.forward  || (i === 0 && kbP1.forward)  || (i === 1 && kbP2.forward),
-                    backward: touchInput.backward || (i === 0 && kbP1.backward) || (i === 1 && kbP2.backward),
-                    left:     touchInput.left     || (i === 0 && kbP1.left)     || (i === 1 && kbP2.left),
-                    right:    touchInput.right    || (i === 0 && kbP1.right)    || (i === 1 && kbP2.right)
-                };
+            if (this.state === 'racing') {
+                this.sound.updateRaceMix(this.cars, this.targetPlayers);
 
-                car.update(dt, effectiveInput, this.track, t);
-                topSpeedRatio = Math.max(topSpeedRatio, Math.abs(car.speed) / car.maxSpeed);
-
-                if (car.lap > car.lastLapNotify && car.lap > 0 && !car.finished) {
-                    car.lastLapNotify = car.lap;
-                    if (car.lap >= this.totalLaps) {
-                        car.finished = true;
-                        car.finishTime = t;
-                        this._notify(`${car.name} FINISHED!`);
-                        this.airConsole.sendToSlot(i, { type: 'vibrate', pattern: [100, 50, 250] });
-                    } else if (car.lap === this.totalLaps - 1) {
-                        this._notify(`${car.name} — FINAL LAP!`);
-                        this.sound.playLapChime();
-                    } else {
-                        this._notify(`${car.name} — Lap ${car.lap + 1}`);
-                        this.sound.playLapChime();
+                for (let i = 0; i < this.targetPlayers; i++) {
+                    const car = this.cars[i];
+                    if (car.lap > car.lastLapNotify && car.lap > 0 && !car.finished) {
+                        car.lastLapNotify = car.lap;
+                        if (car.lap >= this.totalLaps) {
+                            car.finished = true;
+                            car.finishTime = elapsedRaceMs;
+                            this.hud.notifyLap(`${car.name} FINISHED!`);
+                            if (this.network) this.network.sendToSlot(i, { type: 'vibrate', pattern: [100, 50, 240] });
+                        } else if (car.lap === this.totalLaps - 1) {
+                            this.hud.notifyLap(`${car.name} — FINAL LAP!`);
+                            this.sound.playLapChime();
+                        } else {
+                            this.hud.notifyLap(`${car.name} — Lap ${car.lap + 1}`);
+                            this.sound.playLapChime();
+                        }
                     }
                 }
 
-                this._followCam(this.cameras[i], car, dt);
+                // Rank & update HUD + controller telemetry
+                const ranked = this.cars
+                    .slice(0, this.targetPlayers)
+                    .map((car, idx) => ({ idx, prog: car.getRaceProgress(this.track), car }))
+                    .sort((a, b) => b.prog - a.prog);
+                const rankedIndices = ranked.map(r => r.idx);
 
-                const spdEl = document.getElementById(`spdVal${i}`);
-                const lapEl = document.getElementById(`lapVal${i}`);
-                const wwEl  = document.getElementById(`wwAlert${i}`);
-                if (spdEl) spdEl.textContent = car.getSpeedKmh();
-                if (lapEl) lapEl.textContent = Math.min(car.lap + 1, this.totalLaps);
-                if (wwEl) wwEl.style.display = car.wrongWay ? 'block' : 'none';
-            }
+                this.hud.updateRaceHUD(this.cars, this.players, this.targetPlayers, this.totalLaps, rankedIndices, elapsedRaceMs);
+                this.hud.drawMinimap(this.track, this.cars, this.players, this.targetPlayers);
 
-            this.sound.updateEngine(topSpeedRatio);
-            this._handleMultiCarCollisions();
-            this._drawMinimap();
-
-            // Compute live rankings
-            const ranked = this.cars
-                .slice(0, this.targetPlayers)
-                .map((car, idx) => ({ idx, prog: car.getRaceProgress(this.track), car }))
-                .sort((a, b) => b.prog - a.prog);
-
-            const ordLabels = ['1st', '2nd', '3rd', '4th'];
-            const sendTele = now - this.lastTelemetryMs >= 250;
-            if (sendTele) this.lastTelemetryMs = now;
-
-            ranked.forEach((item, rankIdx) => {
-                const posEl = document.getElementById(`posVal${item.idx}`);
-                if (posEl) posEl.textContent = ordLabels[rankIdx] || `${rankIdx + 1}th`;
-
-                if (sendTele) {
-                    this.airConsole.sendToSlot(item.idx, {
-                        type: 'telemetry',
-                        pos: rankIdx + 1,
-                        totalPlayers: this.targetPlayers,
-                        lap: Math.min(item.car.lap + 1, this.totalLaps),
-                        totalLaps: this.totalLaps,
-                        wrongWay: item.car.wrongWay
+                if (nowMs - this.lastTelemetryMs >= 220) {
+                    this.lastTelemetryMs = nowMs;
+                    ranked.forEach((entry, rankIdx) => {
+                        if (this.network) {
+                            this.network.sendToSlot(entry.idx, {
+                                type: 'telemetry',
+                                pos: rankIdx + 1,
+                                totalPlayers: this.targetPlayers,
+                                lap: Math.min(entry.car.lap + 1, this.totalLaps),
+                                totalLaps: this.totalLaps,
+                                wrongWay: entry.car.wrongWay,
+                            });
+                        }
                     });
                 }
-            });
 
-            const activeCars = this.cars.slice(0, this.targetPlayers);
-            const finishedCount = activeCars.filter(c => c.finished).length;
-            if (finishedCount === this.targetPlayers) {
-                this._finish();
-            } else if (finishedCount > 0) {
-                const firstFinish = Math.min(...activeCars.filter(c => c.finished).map(c => c.finishTime));
-                if (t - firstFinish > 20000) {
-                    activeCars.forEach(c => {
-                        if (!c.finished) { c.finished = true; c.finishTime = t; }
-                    });
-                    this._finish();
+                // Check race completion (all finished, or 25s grace period after 1st human finishes)
+                const activeCars = this.cars.slice(0, this.targetPlayers);
+                const finishedCount = activeCars.filter(c => c.finished).length;
+                if (finishedCount === this.targetPlayers) {
+                    this._finishRace();
+                } else if (finishedCount > 0) {
+                    const firstFinish = Math.min(...activeCars.filter(c => c.finished).map(c => c.finishTime));
+                    if (elapsedRaceMs - firstFinish > 25000) {
+                        activeCars.forEach(c => {
+                            if (!c.finished) { c.finished = true; c.finishTime = elapsedRaceMs; }
+                        });
+                        this._finishRace();
+                    }
                 }
             }
 
-            this.$.raceTime.textContent = this._fmt(t);
+            this.renderer.updateChaseCamerasAndEffects(this.cars, this.targetPlayers, dt, viewports);
+            this.renderer.renderSplitScreen(this.targetPlayers, viewports);
+            this.hud.updateStatsAndDebug(
+                this.currentFps, this.avgFrameMs, this.renderer.qualityTier,
+                this.network?.roomCode || '----', this.players, this.cars, this.targetPlayers
+            );
         }
-
-        if (this.state === 'finished') {
-            for (let i = 0; i < this.targetPlayers; i++) {
-                this.cars[i].update(dt, { forward:false, backward:false, left:false, right:false }, this.track, 0);
-                this._followCam(this.cameras[i], this.cars[i], dt);
-            }
-        }
-
-        this._renderMultiSplit();
-    }
-
-    /* ═══════════════ MULTI-SPLIT RENDERING (2, 3, 4 PLAYERS) ═══════════════ */
-    _renderMultiSplit() {
-        const w = window.innerWidth, h = window.innerHeight;
-        const N = this.targetPlayers;
-        if (this.cameras.length < N) return;
-
-        this.renderer.setScissorTest(true);
-
-        if (N === 2) {
-            const halfW = Math.floor(w / 2);
-            this._renderViewport(0, 0, halfW, h, this.cameras[0]);
-            this._renderViewport(halfW, 0, w - halfW, h, this.cameras[1]);
-        } else if (N === 3) {
-            const halfW = Math.floor(w / 2);
-            const halfH = Math.floor(h / 2);
-            this._renderViewport(0, halfH, halfW, h - halfH, this.cameras[0]);
-            this._renderViewport(halfW, halfH, w - halfW, h - halfH, this.cameras[1]);
-            this._renderViewport(0, 0, w, halfH, this.cameras[2]);
-        } else if (N === 4) {
-            const halfW = Math.floor(w / 2);
-            const halfH = Math.floor(h / 2);
-            this._renderViewport(0, halfH, halfW, h - halfH, this.cameras[0]);
-            this._renderViewport(halfW, halfH, w - halfW, h - halfH, this.cameras[1]);
-            this._renderViewport(0, 0, halfW, halfH, this.cameras[2]);
-            this._renderViewport(halfW, 0, w - halfW, halfH, this.cameras[3]);
-        }
-
-        this.renderer.setScissorTest(false);
-    }
-
-    _renderViewport(x, y, w, h, camera) {
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        this.renderer.setViewport(x, y, w, h);
-        this.renderer.setScissor(x, y, w, h);
-        this.renderer.render(this.scene, camera);
     }
 }
 
-/* ═══════════════ LAUNCH ═══════════════ */
+// Register service worker safely on http/https (cache-first static assets + safe update)
+if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+}
+
 new Game();

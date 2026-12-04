@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>CNIMUN Controller 🎮</title>
+    <link rel="stylesheet" href="controller.css">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎮</text></svg>">
+</head>
+<body>
+    <!-- Portrait Orientation Hint (only shown during active gamepad if tall portrait) -->
+    <div id="rotateOverlay" class="rotate-overlay" style="display:none;">
+        <div class="rotate-card">
+            <div class="rotate-icon">📱↻</div>
+            <h2>Rotate Your Phone</h2>
+            <p>Hold your phone sideways (landscape) for steering &amp; pedals.</p>
+            <button id="dismissRotateBtn" type="button" class="dismiss-rotate">Continue Anyway</button>
+        </div>
+    </div>
+
+    <!-- Join / Profile Setup Screen -->
+    <div id="joinScreen" class="c-screen">
+        <div class="join-card">
+            <h1 class="logo-title">🏎️ CNIMUN PAD</h1>
+            <p class="subtitle">Phone Racing Controller</p>
+
+            <div class="form-group">
+                <label for="roomCodeInput">Room Code</label>
+                <input type="text" id="roomCodeInput" placeholder="e.g. 472R" maxlength="12" autocomplete="off" autocorrect="off" autocapitalize="characters">
+            </div>
+
+            <div class="form-group">
+                <label for="playerNameInput">Your Name / Nickname</label>
+                <input type="text" id="playerNameInput" placeholder="Driver Name" maxlength="12" value="Player">
+            </div>
+
+            <div class="form-group">
+                <label>Choose Car Color</label>
+                <div class="color-options" id="colorPicker">
+                    <button type="button" class="color-btn active" data-color="#e83030" style="background:#e83030;" aria-label="Red"></button>
+                    <button type="button" class="color-btn" data-color="#3080e8" style="background:#3080e8;" aria-label="Blue"></button>
+                    <button type="button" class="color-btn" data-color="#2ecc71" style="background:#2ecc71;" aria-label="Green"></button>
+                    <button type="button" class="color-btn" data-color="#f39c12" style="background:#f39c12;" aria-label="Orange"></button>
+                    <button type="button" class="color-btn" data-color="#9b59b6" style="background:#9b59b6;" aria-label="Purple"></button>
+                    <button type="button" class="color-btn" data-color="#e91e63" style="background:#e91e63;" aria-label="Pink"></button>
+                </div>
+            </div>
+
+            <button id="joinBtn" class="primary-btn">🚀 JOIN RACE</button>
+            <div id="joinStatus" class="status-msg"></div>
+        </div>
+    </div>
+
+    <!-- Active Controller Screen -->
+    <div id="gamepadScreen" class="c-screen" style="display:none;">
+        <div class="hud-bar">
+            <div class="player-badge" id="playerBadge">
+                <span id="playerSlotTag" class="badge-tag">P1</span>
+                <span id="badgeName">Player</span>
+            </div>
+            <div class="telemetry-pills">
+                <span id="posBadge" class="tele-pill">POS -</span>
+                <span id="lapBadge" class="tele-pill">LAP 1/3</span>
+                <span id="wrongWayBanner" class="tele-pill wrong-pill" style="display:none;">⚠️ WRONG WAY</span>
+            </div>
+            <div id="connStatus" class="conn-dot online" title="Connected"></div>
+        </div>
+
+        <div class="pad-layout">
+            <!-- Steering Pad (Left) -->
+            <div class="pad-section steer-section">
+                <button id="btnLeft" class="touch-btn steer-btn left-btn" type="button">
+                    <span>◀</span>
+                </button>
+                <button id="btnRight" class="touch-btn steer-btn right-btn" type="button">
+                    <span>▶</span>
+                </button>
+            </div>
+
+            <!-- Pedals / Actions (Right) -->
+            <div class="pad-section pedal-section">
+                <button id="btnBrake" class="touch-btn pedal-btn brake-btn" type="button">
+                    <span class="label">BRAKE</span>
+                    <span class="sub">REV</span>
+                </button>
+                <button id="btnGas" class="touch-btn pedal-btn gas-btn" type="button">
+                    <span class="label">GAS</span>
+                    <span class="sub">ACCEL</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Local vendored PeerJS for zero-server WebRTC P2P communication -->
+    <script src="./vendor/peerjs.min.js"></script>
+    <script src="./js/controller.js"></script>
+</body>
+</html>

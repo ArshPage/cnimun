@@ -1,29 +1,10 @@
-const CACHE_NAME = 'cnimun-racing-v4';
+const CACHE_NAME = 'cnimun-racing-v5';
 const STATIC_ASSETS = [
-    './',
-    './index.html',
-    './styles.css',
-    './controller.html',
-    './controller.css',
-    './controller.manifest.json',
-    './404.html',
     './vendor/peerjs.min.js',
     './vendor/qrcode.min.js',
     './vendor/three/three.module.js',
     './vendor/three/GLTFLoader.js',
     './vendor/three/BufferGeometryUtils.js',
-    './js/config.js',
-    './js/tracks.js',
-    './js/AssetManager.js',
-    './js/Audio.js',
-    './js/Track.js',
-    './js/Car.js',
-    './js/network.js',
-    './js/input.js',
-    './js/renderer.js',
-    './js/hud.js',
-    './js/main.js',
-    './js/controller.js',
     './assets/icons/favicon.svg',
     './assets/icons/icon-192.png',
     './assets/icons/icon-512.png',
@@ -65,20 +46,28 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(req.url);
     if (url.origin !== self.location.origin) return;
 
-    // Network-first for HTML navigations so deployments update immediately; cache-first for models/JS/vendor
-    if (req.mode === 'navigate' || url.pathname.endsWith('.html')) {
+    const isAppCodeOrPage =
+        req.mode === 'navigate' ||
+        url.pathname.endsWith('/') ||
+        (!url.pathname.includes('/vendor/') && /\.(html|js|css|json)$/i.test(url.pathname));
+
+    // Network-first (revalidating CDN cache) for HTML/JS/CSS so deployments update without HTML/JS mismatches
+    if (isAppCodeOrPage) {
         event.respondWith(
-            fetch(req).then((res) => {
-                const copy = res.clone();
-                caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
+            fetch(url.href, { cache: 'no-cache', redirect: 'follow' }).then((res) => {
+                if (res && res.status === 200) {
+                    const copy = res.clone();
+                    caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
+                }
                 return res;
-            }).catch(() => caches.match(req))
+            }).catch(() => caches.match(req, { ignoreSearch: true }))
         );
         return;
     }
 
+    // Cache-first for immutable models, textures, icons, and vendored libraries
     event.respondWith(
-        caches.match(req).then((cached) => {
+        caches.match(req, { ignoreSearch: true }).then((cached) => {
             if (cached) return cached;
             return fetch(req).then((res) => {
                 if (res && res.status === 200) {

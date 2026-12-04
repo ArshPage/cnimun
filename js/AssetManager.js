@@ -66,9 +66,31 @@ export class AssetManager {
         await Promise.all(promises);
     }
 
-    _loadGLTF(url) {
+    _loadGLTF(url, timeoutMs = 10000) {
         return new Promise((resolve, reject) => {
-            this.loader.load(url, resolve, undefined, reject);
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(`Timeout after ${timeoutMs}ms`));
+                }
+            }, timeoutMs);
+            this.loader.load(
+                url,
+                (gltf) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(gltf);
+                },
+                undefined,
+                (err) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            );
         });
     }
 
@@ -156,40 +178,46 @@ export class AssetManager {
             return clonedMat;
         }
 
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width || 512;
-        canvas.height = img.height || 512;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        try {
+            const canvas = document.createElement('canvas');
+            canvas.width = img.width || 512;
+            canvas.height = img.height || 512;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) throw new Error('2D context unavailable');
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const data = imgData.data;
-        const target = new THREE.Color(hexColor);
-        const tr = target.r * 255;
-        const tg = target.g * 255;
-        const tb = target.b * 255;
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const data = imgData.data;
+            const target = new THREE.Color(hexColor);
+            const tr = target.r * 255;
+            const tg = target.g * 255;
+            const tb = target.b * 255;
 
-        for (let i = 0; i < data.length; i += 4) {
-            const r = data[i];
-            const g = data[i + 1];
-            const b = data[i + 2];
-            if (isCarPaintPixel(modelKey, r, g, b)) {
-                const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 140;
-                const factor = Math.max(0.68, Math.min(1.25, lum));
-                data[i]     = Math.min(255, Math.round(tr * factor));
-                data[i + 1] = Math.min(255, Math.round(tg * factor));
-                data[i + 2] = Math.min(255, Math.round(tb * factor));
+            for (let i = 0; i < data.length; i += 4) {
+                const r = data[i];
+                const g = data[i + 1];
+                const b = data[i + 2];
+                if (isCarPaintPixel(modelKey, r, g, b)) {
+                    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 140;
+                    const factor = Math.max(0.68, Math.min(1.25, lum));
+                    data[i]     = Math.min(255, Math.round(tr * factor));
+                    data[i + 1] = Math.min(255, Math.round(tg * factor));
+                    data[i + 2] = Math.min(255, Math.round(tb * factor));
+                }
             }
+            ctx.putImageData(imgData, 0, 0);
+
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.flipY = false;
+            tex.colorSpace = THREE.SRGBColorSpace;
+            tex.needsUpdate = true;
+
+            clonedMat.map = tex;
+            clonedMat.needsUpdate = true;
+        } catch (err) {
+            console.warn('AssetManager: texture tint fallback:', err?.message || err);
+            clonedMat.color = new THREE.Color(hexColor);
         }
-        ctx.putImageData(imgData, 0, 0);
-
-        const tex = new THREE.CanvasTexture(canvas);
-        tex.flipY = false;
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.needsUpdate = true;
-
-        clonedMat.map = tex;
-        clonedMat.needsUpdate = true;
         this.tintedMaterialCache.set(cacheKey, clonedMat);
         return clonedMat;
     }

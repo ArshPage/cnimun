@@ -1,9 +1,9 @@
 import { COLOR_PALETTE, CAR_TYPE_KEYS, TUNING } from './config.js';
 import { getTrackById } from './tracks.js';
-import { AssetManager } from './AssetManager.js';
-import { SoundEngine } from './Audio.js';
-import { Track } from './Track.js';
-import { Car, resolveCarCollisions } from './Car.js';
+import { AssetManager } from './AssetManager.js?v=5';
+import { SoundEngine } from './Audio.js?v=5';
+import { Track } from './Track.js?v=5';
+import { Car, resolveCarCollisions } from './Car.js?v=5';
 import { AirConsoleHost } from './network.js';
 import { InputManager } from './input.js';
 import { SceneRenderer, computeViewportRects } from './renderer.js';
@@ -79,42 +79,55 @@ class Game {
     }
 
     async _boot() {
-        await this.assets.preloadAll((done, total, key) => {
-            this.hud.setLoadingProgress(done, total, key);
-        });
+        try {
+            await this.assets.preloadAll((done, total, key) => {
+                this.hud.setLoadingProgress(done, total, key);
+            });
 
-        this._initPlayersAndCars();
-        this._restoreSavedSlots();
-        const savedOpts = this._loadLobbyOpts();
-        if (savedOpts) this.hud.setLobbySelections(savedOpts);
+            this._initPlayersAndCars();
+            this._restoreSavedSlots();
+            const savedOpts = this._loadLobbyOpts();
+            if (savedOpts) this.hud.setLobbySelections(savedOpts);
 
-        this.loadTrack(savedOpts?.trackId || this.currentTrackDef.id);
-        this.setPlayerMode(savedOpts?.players || 3);
+            this.loadTrack(savedOpts?.trackId || this.currentTrackDef.id);
+            this.setPlayerMode(savedOpts?.players || 3);
 
-        this.network = new AirConsoleHost({
-            onRoomReady: (code) => this.hud.setRoomInfo(code),
-            onNetworkError: (err) => this.hud.setRoomInfo(this.network?.roomCode || '----', `⚠️ Signaling error (${err}).`),
-            onPlayerRegister: (conn, data) => this._registerPlayer(conn, data),
-            onPlayerInput: (slot, inp) => {
-                if (this.players[slot]) this.players[slot].input = inp;
-            },
-            onPlayerPing: (slot, rtt) => {
-                if (this.players[slot]) {
-                    this.players[slot].ping = rtt;
-                    if (this.state === 'menu') this._refreshLobbyUI();
-                }
-            },
-            onPlayerDisconnect: (slot, conn) => this._handleDisconnect(slot, conn),
-            onPlayerLeave: (slot, conn) => this._handleLeave(slot, conn),
-            onLeaderAction: (action) => this._handleLeaderAction(action),
-        });
+            try {
+                this.network = new AirConsoleHost({
+                    onRoomReady: (code) => this.hud.setRoomInfo(code),
+                    onNetworkError: (err) => this.hud.setRoomInfo(this.network?.roomCode || '----', `⚠️ Signaling error (${err}).`),
+                    onPlayerRegister: (conn, data) => this._registerPlayer(conn, data),
+                    onPlayerInput: (slot, inp) => {
+                        if (this.players[slot]) this.players[slot].input = inp;
+                    },
+                    onPlayerPing: (slot, rtt) => {
+                        if (this.players[slot]) {
+                            this.players[slot].ping = rtt;
+                            if (this.state === 'menu') this._refreshLobbyUI();
+                        }
+                    },
+                    onPlayerDisconnect: (slot, conn) => this._handleDisconnect(slot, conn),
+                    onPlayerLeave: (slot, conn) => this._handleLeave(slot, conn),
+                    onLeaderAction: (action) => this._handleLeaderAction(action),
+                });
+            } catch (netErr) {
+                console.warn('AirConsoleHost init failed:', netErr);
+                this.hud.setRoomInfo('OFFLINE', '⚠️ PeerJS unavailable — use Keyboard / Bots.');
+            }
 
-        this.state = 'menu';
-        this.hud.hideLoadingAndShowLobby();
-        this._requestWakeLock();
+            this.state = 'menu';
+            window.__CNIMUN_BOOTED = true;
+            this.hud.hideLoadingAndShowLobby();
+            this._requestWakeLock();
 
-        this.lastFrameMs = performance.now();
-        requestAnimationFrame((t) => this._loop(t));
+            this.lastFrameMs = performance.now();
+            requestAnimationFrame((t) => this._loop(t));
+        } catch (err) {
+            console.error('Game boot failed:', err);
+            if (typeof window.__cnimunBootError === 'function') {
+                window.__cnimunBootError(err?.message || String(err));
+            }
+        }
     }
 
     async _requestWakeLock() {
@@ -780,11 +793,23 @@ class Game {
     }
 }
 
-// Register service worker safely on http/https (cache-first static assets + safe update)
+// Register service worker safely on http/https (network-first app code + cache-first assets)
 if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
     window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        navigator.serviceWorker.register('./sw.js').then((reg) => {
+            reg.update().catch(() => {});
+        }).catch(() => {});
     });
 }
 
-new Game();
+try {
+    new Game();
+} catch (err) {
+    console.error('Game initialization failed:', err);
+    if (typeof window.__cnimunBootError === 'function') {
+        const msg = /webgl/i.test(err?.message || '')
+            ? '3D graphics (WebGL) could not start. Enable hardware acceleration or try Chrome/Edge.'
+            : (err?.message || String(err));
+        window.__cnimunBootError(msg);
+    }
+}

@@ -15,7 +15,7 @@
     <meta name="twitter:image" content="./assets/og-preview.png">
     <link rel="icon" type="image/svg+xml" href="./assets/icons/favicon.svg">
     <link rel="apple-touch-icon" href="./assets/icons/icon-192.png">
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=5">
     <script src="./vendor/qrcode.min.js"></script>
     <script src="./vendor/peerjs.min.js"></script>
 </head>
@@ -44,6 +44,7 @@
                 <div id="loadingBar" class="progress-fill"></div>
             </div>
             <div id="loadingText" class="loading-text">Initializing...</div>
+            <button id="bootRetryBtn" class="btn btn-secondary btn-sm" style="display:none; margin-top:0.9rem;">🔄 Clear Cache &amp; Reload</button>
         </div>
     </div>
 
@@ -258,6 +259,68 @@
     <!-- Split-screen dynamic grid overlays -->
     <div id="splitDividers"></div>
 
+    <script>
+    (function () {
+        var retryBtn = document.getElementById('bootRetryBtn');
+        var textEl = document.getElementById('loadingText');
+        function clearCacheAndReload() {
+            var finish = function () {
+                var sep = location.search ? '&' : '?';
+                location.replace(location.pathname + (location.search || '') + sep + 'cb=' + Date.now() + location.hash);
+            };
+            var tasks = [];
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+                tasks.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                }).catch(function () {}));
+            }
+            if ('caches' in window && caches.keys) {
+                tasks.push(caches.keys().then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                }).catch(function () {}));
+            }
+            Promise.all(tasks).then(finish, finish);
+        }
+        if (retryBtn) retryBtn.addEventListener('click', clearCacheAndReload);
+
+        window.__cnimunBootError = function (msg) {
+            if (window.__CNIMUN_BOOTED) return;
+            if (textEl) {
+                textEl.style.color = '#fca5a5';
+                textEl.textContent = 'Startup error: ' + msg;
+            }
+            if (retryBtn) retryBtn.style.display = 'inline-block';
+        };
+
+        if (typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.supports && !HTMLScriptElement.supports('importmap')) {
+            window.__cnimunBootError('Browser does not support Import Maps. Please update Chrome, Edge, Firefox, or Safari.');
+        }
+
+        window.addEventListener('error', function (e) {
+            if (!window.__CNIMUN_BOOTED && e && e.message) {
+                window.__cnimunBootError(e.message);
+            }
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+            if (!window.__CNIMUN_BOOTED) {
+                var r = e && e.reason;
+                window.__cnimunBootError((r && r.message) || String(r || 'Module failed to load'));
+            }
+        });
+
+        setTimeout(function () {
+            if (window.__CNIMUN_BOOTED) return;
+            var overlay = document.getElementById('loadingOverlay');
+            if (overlay && overlay.style.display !== 'none') {
+                if (textEl && textEl.textContent === 'Initializing...') {
+                    window.__cnimunBootError('Still waiting on browser cache or WebGL. Try Clear Cache & Reload.');
+                } else if (retryBtn) {
+                    retryBtn.style.display = 'inline-block';
+                }
+            }
+        }, 12000);
+    })();
+    </script>
     <script type="importmap">
     {
         "imports": {
@@ -266,6 +329,6 @@
         }
     }
     </script>
-    <script type="module" src="./js/main.js"></script>
+    <script type="module" src="./js/main.js?v=5"></script>
 </body>
 </html>
